@@ -1,0 +1,135 @@
+# Get-or-create the REALITY identity (private key, public key, shortId).
+#
+# The key pair is generated exactly ONCE and then lives in SSM. Every later run
+# — including a full instance re-create after the IP gets blocked — reuses it,
+# so vless:// links already handed out keep working untouched.
+#
+# Requires the xray binary on the target host, so this runs after xray install.
+
+- name: REALITY | load private key from SSM
+  include_tasks: read.yml
+  vars:
+    ssm_name: "{{ ssm_param_reality_priv }}"
+
+- name: REALITY | remember stored private key
+  set_fact:
+    reality_private_key_stored: "{{ ssm_value }}"
+  no_log: true
+
+- name: REALITY | decide whether to generate (missing, or forced by ssm_regenerate)
+  set_fact:
+    reality_bootstrap: "{{ (reality_private_key_stored | length) == 0 or (ssm_regenerate | bool) }}"
+
+- name: REALITY | warn that a forced regeneration invalidates every client link
+  debug:
+    msg: >-
+      ssm_regenerate=true — overwriting the existing REALITY identity.
+      All vless:// links become invalid and must be re-issued to every client.
+  when:
+    - ssm_regenerate | bool
+    - (reality_private_key_stored | length) > 0
+
+# --- First run only: generate and persist -----------------------------------
+
+- name: REALITY | generate a new X25519 key pair
+  command: xray x25519
+  register: xray_key_output
+  when: reality_bootstrap
+  changed_when: reality_bootstrap
+  no_log: true
+
+# Xray keeps renaming these fields across releases. Known spellings, oldest to
+# newest, all matched here rather than one fixed literal:
+#   Private key: X       / Public key: X
+#   PrivateKey: X        / PublicKey: X
+#                        / Password: X
+#   PrivateKey: X        / Password (PublicKey): X      <- 26.x
+# regex_findall, not regex_search: with a capture group and no match,
+# regex_search calls .group() on None and dies inside the filter, before any
+# default() can apply — so a rename would abort the run with an opaque filter
+# error instead of the actionable failure below. regex_findall just returns [].
+#
+# Must stay double-quoted: a YAML block scalar (>-) does not process escapes,
+# so \\s would reach the regex as a literal backslash and never match.
+- name: REALITY | parse generated key pair
+  set_fact:
+    reality_private_key: "{{ xray_key_output.stdout | regex_findall('(?im)^\\s*private\\s?key\\s*:\\s*(\\S+)\\s*$') | default([''], true) | first }}"
+    reality_public_key: "{{ xray_key_output.stdout | regex_findall('(?im)^\\s*(?:public\\s?key|password(?:\\s*\\(\\s*public\\s?key\\s*\\))?)\\s*:\\s*(\\S+)\\s*$') | default([''], true) | first }}"
+  when: reality_bootstrap
+  no_log: true
+
+- name: REALITY | fail early if the key pair could not be parsed
+  fail:
+    msg: >-
+      Could not parse `xray x25519` output. The Xray release probably changed its
+      output format again — inspect it manually and update the regex in
+      roles/ssm/tasks/reality.yml. Pin xray_version to avoid surprise upgrades.
+  when:
+    - reality_bootstrap
+    - (reality_private_key | default('') | length) == 0 or (reality_public_key | default('') | length) == 0
+
+- name: REALITY | generate a random shortId
+  set_fact:
+    reality_short_id: "{{ lookup('pipe', 'openssl rand -hex 8') }}"
+  when: reality_bootstrap
+
+- name: REALITY | persist private key to SSM
+  include_tasks: write.yml
+  vars:
+    ssm_name: "{{ ssm_param_reality_priv }}"
+    ssm_put_value: "{{ reality_private_key }}"
+  when: reality_bootstrap
+
+- name: REALITY | persist public key to SSM
+  include_tasks: write.yml
+  vars:
+    ssm_name: "{{ ssm_param_reality_pub }}"
+    ssm_put_value: "{{ reality_public_key }}"
+  when: reality_bootstrap
+
+- name: REALITY | persist shortId to SSM
+  include_tasks: write.yml
+  vars:
+    ssm_name: "{{ ssm_param_reality_sid }}"
+    ssm_put_value: "{{ reality_short_id }}"
+  when: reality_bootstrap
+
+# --- Every later run: restore from SSM ---------------------------------------
+#
+# The public key is stored rather than re-derived on purpose: deriving it again
+# means parsing `xray x25519 -i ...` output, which is exactly the thing that
+# keeps changing between releases.
+
+- name: REALITY | restore private key
+  set_fact:
+    reality_private_key: "{{ reality_private_key_stored }}"
+  when: not reality_bootstrap
+  no_log: true
+
+- name: REALITY | load public key from SSM
+  include_tasks: read.yml
+  vars:
+    ssm_name: "{{ ssm_param_reality_pub }}"
+  when: not reality_bootstrap
+
+- name: REALITY | restore public key
+  set_fact:
+    reality_public_key: "{{ ssm_value }}"
+  when: not reality_bootstrap
+
+- name: REALITY | load shortId from SSM
+  include_tasks: read.yml
+  vars:
+    ssm_name: "{{ ssm_param_reality_sid }}"
+  when: not reality_bootstrap
+
+- name: REALITY | restore shortId
+  set_fact:
+    reality_short_id: "{{ ssm_value }}"
+  when: not reality_bootstrap
+
+- name: REALITY | report identity source (public data only)
+  debug:
+    msg: >-
+      REALITY identity {{ 'generated and stored in SSM' if reality_bootstrap else 'restored from SSM' }}
+      — pbk={{ reality_public_key }} sid={{ reality_short_id }}

@@ -1,0 +1,53 @@
+# === AWS SSM Parameter Store: single source of truth for long-lived identity ===
+#
+# Parameter naming and encryption settings live here. The knobs an operator
+# actually tunes (deploy_env, lightsail_region) stay in group_vars/all.yml.
+
+aws_region: "{{ lightsail_region }}"
+
+# Namespace for this deployment. Set deploy_env to run a second isolated stack.
+# Top-level namespace for this deployment's parameters. Override it in
+# 99-local.yml so the repository is not tied to one installation's naming.
+#
+# Careful: changing it after the first run points the roles at an empty
+# namespace, so they generate a fresh identity and every issued vless:// link
+# and WireGuard config stops working. Set it once, before the first deploy.
+ssm_namespace: "vpn"
+
+ssm_prefix: "/{{ ssm_namespace }}/{{ deploy_env | default('prod') }}"
+
+# 'alias/aws/ssm' is the free AWS-managed key. Switch to a customer-managed key
+# for per-key IAM policy and CloudTrail visibility into who decrypted what.
+ssm_kms_key_id: "alias/aws/ssm"
+
+ssm_param_reality_priv: "{{ ssm_prefix }}/xray/reality_private_key"
+ssm_param_reality_pub: "{{ ssm_prefix }}/xray/reality_public_key"
+ssm_param_reality_sid: "{{ ssm_prefix }}/xray/reality_short_id"
+ssm_param_clients: "{{ ssm_prefix }}/xray/clients"
+ssm_param_wg_priv: "{{ ssm_prefix }}/wireguard/server_private_key"
+ssm_param_wg_peers: "{{ ssm_prefix }}/wireguard/peers"
+ssm_param_wg_obfuscation: "{{ ssm_prefix }}/wireguard/obfuscation"
+
+# Tunnel address pool, derived from wg_server_address (e.g. 10.10.10.1/27).
+# The server holds .1, peers are handed the lowest free address from .2 up.
+wg_peer_ip_base: "{{ wg_server_address | regex_replace('^(\\d+\\.\\d+\\.\\d+)\\.\\d+/\\d+$', '\\1') }}"
+wg_peer_octet_start: 2
+wg_peer_octet_max: "{{ (2 ** (32 - (wg_server_address | regex_replace('^.*/', '') | int))) - 2 }}"
+
+# Which identities to resolve. Tied to the install_* toggles so a stack that
+# does not deploy WireGuard never creates a WireGuard key.
+ssm_manage_xray: "{{ install_xray | default(true) }}"
+ssm_manage_wireguard: "{{ install_wireguard | default(true) }}"
+
+# Force a fresh identity instead of reusing what is in SSM.
+#
+# false (default) — create only what is missing; anything already stored is
+#                   reused untouched, so re-runs and instance rebuilds never
+#                   invalidate credentials that clients already have.
+# true            — DESTRUCTIVE: regenerate and overwrite. Every vless:// link
+#                   and every WireGuard peer must be re-issued afterwards.
+#
+# Intended as a one-off flag for a suspected key compromise:
+#   ansible-playbook playbook/playbook.yml -e ssm_regenerate=true
+# Leave it false in group_vars so a routine run can never wipe the identity.
+ssm_regenerate: false

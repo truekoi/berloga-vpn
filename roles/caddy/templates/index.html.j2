@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>API Status</title>
+  <style>
+    body {
+      font-family: system-ui, sans-serif;
+      background-color: #f9f9f9;
+      color: #333;
+      padding: 40px;
+    }
+    .card {
+      background: white;
+      padding: 20px;
+      max-width: 600px;
+      margin: auto;
+      border-radius: 12px;
+      box-shadow: 0 4px 10px rgba(0,0,0,0.05);
+    }
+    .status {
+      font-size: 1.2rem;
+      margin-top: 10px;
+      color: #1b8c1b;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>API Service: Online</h1>
+    <p class="status">Status Code: <strong>200 OK</strong></p>
+    <p>Request ID: <code>#{{ RANDOM_UUID }}</code></p>
+    <p>Latency: <code>22ms</code></p>
+    <hr />
+    <p style="font-size: 0.9rem; color: #666;">© 2025 Hive API Platform</p>
+  </div>
+</body>
+</html>

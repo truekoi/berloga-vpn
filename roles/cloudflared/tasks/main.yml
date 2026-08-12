@@ -1,0 +1,137 @@
+# Encrypted upstream resolver for WireGuard clients:
+#   WG client -> dnsmasq (:53) -> unbound (:5053) -> DNS-over-TLS upstream
+#
+# History, so the next person does not retrace it:
+#   - cloudflared proxy-dns: REMOVED upstream in 2026.2.0 over a vulnerability
+#     in its DNS library. The binary now exits immediately; nothing to pin to.
+#   - dnscrypt-proxy: not present in this Debian 12 image's repositories
+#     (apt-cache policy returns nothing), so it cannot be installed here.
+#   - unbound: in Debian main, long-maintained. Uses DoT rather than DoH, which
+#     is equivalent here — the leg being protected is server -> upstream, and
+#     that server sits outside the filtered network.
+#
+# The role directory is still named `cloudflared` for history; nothing in it
+# uses cloudflared any more.
+#
+# Xray resolves on its own (xray_dns_upstream), so this path is WireGuard-only.
+
+- block:
+
+    # --- Clear out the previous, dead resolver -----------------------------
+
+    - name: Stop and disable the obsolete cloudflared DoH service
+      systemd:
+        name: cloudflared-doh
+        state: stopped
+        enabled: false
+      failed_when: false
+
+    - name: Remove obsolete cloudflared artefacts
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/cloudflared-doh.service
+        - /usr/local/bin/cloudflared
+      register: old_resolver_removed
+
+    - name: Reload systemd after removing the old unit
+      systemd:
+        daemon_reload: yes
+      when: old_resolver_removed is changed
+
+    # --- unbound -------------------------------------------------------------
+
+    - name: Install unbound and a DNS client for verification
+      apt:
+        name:
+          - unbound
+          # dig, used by the probe below. A "listening port" is not proof the
+          # resolver answers, so the check issues a real query.
+          - bind9-dnsutils
+          - ca-certificates
+        state: present
+        update_cache: yes
+
+    # Debian's unbound-resolvconf rewrites /etc/resolv.conf to point at unbound.
+    # The dnsmasq role owns that file, so leaving this enabled makes the two
+    # fight over it.
+    - name: Disable unbound-resolvconf so it does not fight dnsmasq over resolv.conf
+      systemd:
+        name: unbound-resolvconf.service
+        enabled: false
+        state: stopped
+      failed_when: false
+
+    - name: Deploy the encrypted-resolver config
+      template:
+        src: encrypted-dns.conf.j2
+        dest: /etc/unbound/unbound.conf.d/encrypted-dns.conf
+        mode: '0644'
+        validate: 'unbound-checkconf %s'
+      notify: Restart encrypted resolver
+
+    - name: Enable and start unbound
+      systemd:
+        name: unbound
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+    - name: Flush handlers so the resolver is live before it is probed
+      meta: flush_handlers
+
+    - name: Wait for the resolver port to accept connections
+      wait_for:
+        port: "{{ doh_port }}"
+        host: 127.0.0.1
+        state: started
+        timeout: 30
+
+    # The real check: a query that must traverse DoT to an upstream and come
+    # back. Retried because the first TLS handshake can lag behind startup.
+    - name: Verify the resolver answers over the encrypted upstream
+      command: "dig +short +time=5 +tries=1 @127.0.0.1 -p {{ doh_port }} cloudflare.com A"
+      register: doh_probe
+      changed_when: false
+      retries: 6
+      delay: 5
+      until: doh_probe.rc == 0 and (doh_probe.stdout | trim | length) > 0
+
+    - name: Show the resolver check result
+      debug:
+        msg: "Encrypted resolver on 127.0.0.1:{{ doh_port }} answered: {{ doh_probe.stdout_lines | first }} (DoT upstreams: {{ dot_upstreams | join(', ') }})"
+
+  rescue:
+    - name: Collect resolver service state
+      command: "systemctl status unbound --no-pager -l"
+      register: doh_status
+      failed_when: false
+      changed_when: false
+
+    - name: Collect resolver journal
+      command: "journalctl -u unbound -n 40 --no-pager"
+      register: doh_journal
+      failed_when: false
+      changed_when: false
+
+    - name: Collect resolver config check
+      command: "unbound-checkconf"
+      register: doh_checkconf
+      failed_when: false
+      changed_when: false
+
+    - name: Show why the resolver did not come up
+      debug:
+        msg: >-
+          {{ (doh_status.stdout_lines | default([]))
+             + ['--- journal ---'] + (doh_journal.stdout_lines | default([]))
+             + ['--- checkconf ---'] + (doh_checkconf.stdout_lines | default([]))
+             + (doh_checkconf.stderr_lines | default([])) }}
+
+    - name: Fail with the diagnostics above
+      fail:
+        msg: "Encrypted resolver did not come up — see the service state, journal and checkconf above."
+
+  when: install_doh | bool
+  tags: [cloudflared, doh]

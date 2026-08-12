@@ -1,0 +1,8 @@
+# Your Route 53 Hosted Zone ID (e.g., ZONEID123456)
+route53_zone_id: ""
+
+# DNS record to update (e.g., vpn.example.com)
+domain: ""
+
+# TTL for the A record
+route53_ttl: 500

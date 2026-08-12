@@ -1,0 +1,41 @@
+acme_cert_cn: "{{ domain }}"
+acme_cert_alt_names:
+  - "{{ domain }}"
+  - "www.{{ domain }}"  # Optional additional SANs
+#certbot_desired_version: "2.1.0"
+xray_enable_bbr: true
+xray_reality: true
+xray_tls: false
+xray_reality_server_name: "swcdn.apple.com"
+xray_reality_dest: "{{ xray_reality_server_name }}:443"
+xray_dns_query_strategy: "UseIPv4"
+
+# Transport for the VLESS inbound: "tcp" or "xhttp".
+#
+# tcp   — REALITY + XTLS Vision. One long-lived connection. Simplest, widest
+#         client support, best raw throughput when nothing interferes.
+# xhttp — REALITY + XHTTP with XMUX. The tunnel becomes a series of short HTTP
+#         requests rather than one continuous stream.
+#
+# Switch to xhttp when throughput collapses after the first transfer: a single
+# session moving a large continuous volume is what per-flow shaping keys on,
+# and short requests do not present that shape. Costs some efficiency and needs
+# a client that speaks XHTTP (recent v2rayN / Streisand / Happ; older ones do
+# not). Vision is dropped automatically — it is TCP-only.
+#
+# Changing this changes the transport in every vless:// link, so all clients
+# must re-import.
+xray_transport: "tcp"
+
+# Path for the XHTTP endpoint. Not a secret and not a password — REALITY already
+# authenticates — but an unusual path keeps the endpoint from being stumbled
+# upon by scanners probing common ones.
+xray_xhttp_path: "/assets/media"
+xray_xhttp_mode: "auto"
+
+# TCP MSS advertised on outgoing SYNs. 1400 = 1440 (a safe path MTU once a few
+# layers of encapsulation are accounted for) minus the 40-byte TCP/IP header.
+# Deliberately below the theoretical 1460 for a 1500 path: the margin costs a
+# fraction of a percent of throughput and buys immunity to any extra header on
+# the way. See roles/xray/tasks/mss_clamp.yml for why this is needed at all.
+mss_clamp_value: 1400

@@ -1,0 +1,127 @@
+# Build `xray_clients` from SSM instead of from the repository.
+#
+# A VLESS UUID *is* the credential. Keeping it in group_vars makes the whole
+# repo a secret, and anyone who ever sees it has permanent access. Here the
+# UUIDs are generated on first run, stored encrypted in SSM, and reused after.
+#
+# The roster of NAMES stays in group_vars — that part is not secret. Add a name
+# and re-run to add a client: existing UUIDs are never regenerated.
+
+- name: CLIENTS | load roster from SSM
+  include_tasks: read.yml
+  vars:
+    ssm_name: "{{ ssm_param_clients }}"
+
+- name: CLIENTS | parse stored roster
+  set_fact:
+    xray_clients_stored: "{{ (ssm_value | from_json) if (ssm_value | length) > 0 else [] }}"
+  no_log: true
+
+# Keep only names still on the roster. A name removed from users is
+# a revocation: dropping it here drops it from the config and from SSM, so the
+# UUID stops working instead of quietly living on with access.
+# With ssm_regenerate, nothing is kept — every client gets a brand new UUID.
+- name: CLIENTS | keep stored UUIDs that are still on the roster
+  set_fact:
+    xray_clients_kept: >-
+      {{ [] if (ssm_regenerate | bool)
+         else (xray_clients_stored | selectattr('name', 'in', users) | list) }}
+  no_log: true
+
+- name: CLIENTS | report revoked clients
+  debug:
+    msg: >-
+      Revoking {{ (xray_clients_stored | map(attribute='name') | list | difference(users)) | join(', ') }}
+      — removed from the roster, so their UUIDs are dropped from SSM and from the Xray config.
+  when: (xray_clients_stored | map(attribute='name') | list | difference(users)) | length > 0
+
+- name: CLIENTS | warn that a forced regeneration invalidates every client link
+  debug:
+    msg: >-
+      ssm_regenerate=true — issuing new UUIDs for all clients.
+      Every vless:// link becomes invalid and must be re-issued.
+  when:
+    - ssm_regenerate | bool
+    - xray_clients_stored | length > 0
+
+- name: CLIENTS | determine which names still need a UUID
+  set_fact:
+    xray_names_missing: "{{ users | difference(xray_clients_kept | map(attribute='name') | list) }}"
+
+# no_log because a VLESS UUID *is* the credential — it is the whole of what a
+# client presents to authenticate. Without it the freshly generated UUIDs are
+# printed by any -v run and land in Ansible's log, which is the one place they
+# were never supposed to appear (the entire point of keeping them in SSM).
+- name: CLIENTS | generate UUIDs for new clients
+  command: uuidgen
+  register: uuidgen_result
+  loop: "{{ xray_names_missing }}"
+  changed_when: true
+  delegate_to: localhost
+  become: false
+  no_log: true
+
+# Lower-cased on purpose: uuidgen returns upper case on macOS, and while Xray
+# parses either, some clients compare the UUID in a vless:// link as a string
+# and reject the upper-case form.
+- name: CLIENTS | build entries for new clients
+  set_fact:
+    xray_clients_new: "{{ xray_clients_new | default([]) + [{'name': item.item, 'id': item.stdout | trim | lower}] }}"
+  loop: "{{ uuidgen_result.results | default([]) | rejectattr('skipped', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.item }}"
+  no_log: true
+
+- name: CLIENTS | assemble full roster
+  set_fact:
+    xray_clients_all: "{{ xray_clients_kept + (xray_clients_new | default([])) }}"
+  no_log: true
+
+# Applies to UUIDs already in SSM as well, not just freshly generated ones:
+# rosters stored before this normalisation hold upper-case values, and the
+# rewrite below persists the lower-cased form once. Same UUID either way — Xray
+# parses it into bytes — so nobody's access changes.
+- name: CLIENTS | normalise UUIDs to lower case
+  set_fact:
+    xray_clients_all: >-
+      {{ dict(xray_clients_all | map(attribute='name')
+              | zip(xray_clients_all | map(attribute='id') | map('lower')))
+         | dict2items(key_name='name', value_name='id') }}
+  no_log: true
+
+# The roster is written to SSM in the next task and becomes the source of truth
+# for every later run, so a short roster would silently persist — and the only
+# visible symptom is a user whose vless:// link never appears. Fail here instead.
+- name: CLIENTS | verify every user got a UUID
+  assert:
+    that:
+      - (xray_clients_all | length) == (users | length)
+      - (xray_clients_all | map(attribute='name') | sort | list) == (users | sort | list)
+      - (xray_clients_all | map(attribute='id') | unique | list | length) == (users | length)
+    fail_msg: >-
+      Client roster is incomplete: {{ xray_clients_all | length }} entries for
+      {{ users | length }} users
+      (missing: {{ users | difference(xray_clients_all | map(attribute='name') | list) | join(', ') or 'none' }}).
+      Refusing to persist it to SSM, since that would make the short roster
+      authoritative for every later run.
+    quiet: true
+
+# Covers every case that changes the roster: a client added, a client revoked,
+# or a forced regeneration. Comparing against what was read keeps the run
+# idempotent when nothing changed.
+- name: CLIENTS | persist roster to SSM when it changed
+  include_tasks: write.yml
+  vars:
+    ssm_name: "{{ ssm_param_clients }}"
+    ssm_put_value: "{{ xray_clients_all | to_json }}"
+  when: xray_clients_all != xray_clients_stored
+
+- name: CLIENTS | expand roster into Xray client objects
+  set_fact:
+    xray_clients: >-
+      {{ xray_clients_all | map('combine', {'flow': xray_client_flow, 'level': 0}) | list }}
+  no_log: true
+
+- name: CLIENTS | report roster (names only, no credentials)
+  debug:
+    msg: "Xray clients: {{ xray_clients_all | length }} ({{ xray_clients_all | map(attribute='name') | join(', ') }})"

@@ -1,0 +1,16 @@
+# Reusable: persist one secret to SSM as an encrypted SecureString.
+#
+# Caller passes: ssm_name, ssm_put_value
+
+- name: "SSM | write {{ ssm_name }}"
+  command: >
+    aws {{ aws_cli_profile }} ssm put-parameter
+    --name {{ ssm_name }}
+    --type SecureString
+    --key-id {{ ssm_kms_key_id }}
+    --value {{ ssm_put_value | quote }}
+    --overwrite
+    --region {{ aws_region }}
+  delegate_to: localhost
+  become: false
+  no_log: true

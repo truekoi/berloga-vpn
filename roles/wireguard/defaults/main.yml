@@ -1,0 +1,89 @@
+# WireGuard interface settings
+force_wireguard_deploy: false
+wg_server_address: "10.10.10.1/24"
+wg_port: 51820
+
+# === AmneziaWG (obfuscated WireGuard) ===
+#
+# Plain WireGuard has a fixed handshake signature that DPI equipment
+# fingerprints and throttles or drops outright. AmneziaWG pads the handshake and
+# randomises the message-type headers, so the tunnel stops looking like
+# WireGuard on the wire.
+#
+# Both ends must run AmneziaWG — clients need an Amnezia-capable app
+# (AmneziaVPN, or WireGuard forks that support awg). If any client cannot,
+# set this false and fall back to plain WireGuard.
+wg_obfuscation: true
+
+# AmneziaWG protocol generation.
+#
+#   2 — adds S3 (cookie-reply junk) and S4 (per-transport-packet junk).
+#       Required by AmneziaVPN 4.8.12.9+, which defaults to AmneziaWG 2.0 and
+#       will not connect with a 1.0 profile.
+#   1 — the original S1/S2 + H1..H4 profile. Keep only for clients too old to
+#       understand S3/S4.
+#
+# Switching this regenerates the obfuscation profile (the parameter set differs),
+# which invalidates every client config already handed out — they must be
+# re-issued. The server side supports both: amneziawg-tools v3.x parses the full
+# set (Jc/Jmin/Jmax, S1..S4, H1..H4, I1..I5).
+wg_awg_version: 2
+
+# Junk-packet settings. The protocol permits these to differ per peer, so unlike
+# S1..S4/H1..H4 they are plain variables rather than stored identity.
+#   Jc   1-128, recommended 4-12   — junk packets sent before the handshake
+#   Jmin/Jmax  recommended 8-80    — junk packet size bounds (Jmin < Jmax)
+#
+# Values match a known-working AmneziaWG 2.0 profile. The previous set (6/8/80)
+# was at the top of the allowed ranges; larger junk means more per-packet
+# overhead for no extra concealment.
+wg_awg_jc: 4
+wg_awg_jmin: 10
+wg_awg_jmax: 50
+
+# Toolchain differs between the two: wg/wg-quick vs awg/awg-quick.
+wg_bin: "{{ 'awg' if wg_obfuscation | bool else 'wg' }}"
+wg_quick_unit: "{{ 'awg-quick' if wg_obfuscation | bool else 'wg-quick' }}"
+wg_interface_name: "{{ 'awg0' if wg_obfuscation | bool else 'wg0' }}"
+wg_config_dir: "{{ '/etc/amnezia/amneziawg' if wg_obfuscation | bool else '/etc/wireguard' }}"
+
+# AmneziaWG ships via Amnezia's Launchpad PPA. Debian has no native repo, so the
+# Ubuntu PPA is used with an explicit codename — verify this matches what the
+# PPA actually publishes if the install task fails.
+amneziawg_ppa_codename: jammy
+
+# Swap, needed because the DKMS build OOMs on a 512 MB nano instance. 2G is
+# comfortably above the compiler's peak; it is kept afterwards since a box this
+# small benefits from having some.
+swap_file: /swapfile
+swap_size: 2G
+
+# List of peers to configure (populated from SSM; see roles/ssm/tasks/wg_peers.yml)
+wg_peers: []
+
+# DNS advertised to clients. Defaults to the server's tunnel address, i.e. the
+# dnsmasq -> DoH chain on the box: queries leave the machine encrypted and the
+# local network sees no plaintext DNS.
+#
+# Set to "" to emit no DNS line at all, which makes each client fall back to
+# whatever its own app is configured with. Worth trying when a client's DNS
+# handling fights the tunnel-side resolver — the macOS AmneziaVPN build installs
+# a system DNS proxy that swallows every UDP :53 query, so nothing reaches the
+# tunnel and names stop resolving while ICMP and TCP keep working.
+#
+# The trade-off is real: with no tunnel DNS, lookups go to the client's own
+# resolver and the ISP sees which domains are requested again.
+wg_client_dns: "{{ wg_server_address | regex_replace('/.*$', '') }}"
+
+# The MTU written into client configs verbatim — no arithmetic on top.
+#
+# 1376 is what a known-working AmneziaWG 2.0 profile uses, and it is low enough
+# to absorb the obfuscation overhead on top of WireGuard's own: junk padding
+# rides along with every transport packet, so the usable payload is smaller than
+# plain WireGuard's 1420.
+#
+# Too high is the nastier failure: the handshake completes and ping works, since
+# both are small, while anything full-size silently disappears — the tunnel looks
+# connected but pages never load. Raise this only against a measured path MTU.
+wg_client_mtu: 1376
+wg_key_dir: "{{ wg_config_dir }}/keys"

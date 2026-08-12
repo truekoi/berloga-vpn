@@ -1,0 +1,237 @@
+# Installation toggles
+install_lightsail: true
+install_route53: true
+install_doh: true          # DoH resolver for WireGuard clients (dnscrypt-proxy)
+install_dnsmasq: true
+install_wireguard: true
+install_xray: true
+install_caddy: false
+xray_reality: true
+xray_tls: false
+
+# ============================================================================
+# ADDRESS — the DNS name clients connect to
+# ============================================================================
+#
+# Under REALITY this is only the address. The masquerade is the SNI
+# (xray_reality_server_name = swcdn.apple.com) and has nothing to do with it, so
+# this name never has to look like anything in particular.
+#
+# Using a name rather than the raw IP is the whole point: when the IP is blocked
+# and the instance is rebuilt, only the A record moves — every vless:// link and
+# WireGuard config already handed out keeps working.
+#
+# Set the zone and the subdomain; the FQDN is assembled from them, so the two
+# can never drift apart.
+#   subdomain: reality  ->  reality.hivetestlab.online
+#   subdomain: ""       ->  hivetestlab.online        (zone apex)
+route53_zone_name: example.com
+subdomain: vpn
+
+domain: "{{ (subdomain ~ '.' ~ route53_zone_name) if (subdomain | length) > 0 else route53_zone_name }}"
+
+# A www.* alias. Pointless for a VPN endpoint, so off by default.
+route53_create_www: false
+
+# === Secrets: AWS SSM Parameter Store (see roles/ssm) ===
+#
+# SSM is the single source of truth for every long-lived credential. That is what
+# makes the stack survive the operation that matters most: when
+# the Lightsail IP is blocked and the instance is rebuilt from scratch, the
+# REALITY key pair, shortId, client UUIDs and the WireGuard server key are all
+# restored from SSM — every vless:// link already handed out keeps working, and
+# only the A record changes.
+#
+# All AWS calls are made from the control node; the VPS never gets credentials.
+# Parameter names and the KMS key are in roles/ssm/defaults/main.yml.
+
+# Namespace selector: change to spin up a second, fully isolated stack.
+deploy_env: prod
+
+# AWS profile used for every API call (Lightsail, SSM, Route53).
+#
+# Pinned on purpose. This control node has no [default] profile — only named
+# ones — so leaving it empty makes every AWS call fail with "Unable to locate
+# credentials". Pinning also prevents the opposite failure: an exported
+# AWS_PROFILE from another account silently receiving the instance and secrets.
+#
+# Override per run with -e aws_profile=<name>. Set it to "" to fall back to the
+# environment ($AWS_PROFILE, then [default]).
+#
+# The playbook prints the resolved account before creating anything.
+aws_profile: "default"
+
+# Assembled once, appended to every aws CLI call.
+aws_cli_profile: "{{ ('--profile ' ~ aws_profile) if (aws_profile | length > 0) else '' }}"
+
+# Lightsail
+lightsail_region: "eu-west-1"
+lightsail_instance_name: vpn-gw
+lightsail_bundle_id: nano_3_0
+lightsail_key_pair_name: vpn-key
+lightsail_ssh_user: admin
+lightsail_ssh_key_path: "~/.ssh/vpn-key"
+
+# Public Ports Map
+
+enable_extra_rules: true
+public_ports_list:
+  # - { from_port: 22, to_port: 22, protocol: tcp } # enabled by default at Lightsail
+  # - { from_port: 80, to_port: 80, protocol: tcp } # enabled by default at Lightsail
+  # - { from_port: "{{ caddy_port }}", to_port: "{{ caddy_port }}", protocol: tcp }
+  - { from_port: "{{ xray_port }}", to_port: "{{ xray_port }}", protocol: tcp }
+
+extra_ports:
+  - { from_port: "{{ wg_port }}", to_port: "{{ wg_port }}", protocol: udp }
+
+
+
+# ============================================================================
+# USERS — the only list you normally edit
+# ============================================================================
+#
+# One roster drives everything: each name gets an Xray VLESS UUID *and* a
+# WireGuard peer (keypair + tunnel address), all generated automatically and
+# stored in SSM.
+#
+#   add a user     -> append a name, then:
+#                     ansible-playbook playbook/playbook.yml --tags users
+#                     (existing users keep their credentials; no reinstall)
+#   revoke a user  -> delete the name and run the same command
+#
+users:
+  - alice
+  - bob
+
+# WireGuard
+#
+# NOT 51820. That is WireGuard's registered default and the single cheapest
+# signal a DPI box can act on: it may drop client->server UDP there while letting
+# the return direction through, which produces a uniquely misleading failure —
+# handshakes occasionally complete, the tunnel reports "connected", and not one
+# byte of data ever reaches the server. Captures showed exactly that: outbound
+# packets from the server to the client, zero inbound, zero on the tunnel
+# interface, while the client sat there pinging.
+#
+# Obfuscation cannot save a config on this port: AmneziaWG disguises packet
+# contents and sizes, not the port number in the UDP header.
+#
+# Any high, unremarkable port works. Avoid other protocol defaults (500/4500
+# IPSec, 1194 OpenVPN, 51820 WireGuard) and anything a scanner expects.
+wg_port: 43812
+
+# Deliberately not 10.10.x or 192.168.x. Home routers hand out those, and some
+# route the whole of 10.0.0.0/8 to the LAN gateway — one such network sent every
+# packet for the tunnel's own 10.10.10.1 out over Wi-Fi instead of the tunnel.
+# Everything still "worked" (the local router answered pings from that address),
+# but the tunnel DNS served on it was unreachable, so names stopped resolving
+# while the rest of the traffic went through fine.
+#
+# A /27 leaves 29 usable peer addresses; widen it if the roster outgrows that.
+wg_server_address: 10.77.13.1/27
+
+# Xray
+# REALITY dest/SNI.
+#
+# Moved off swcdn.apple.com: Xray itself warns at startup that Apple/iCloud as a
+# target can get the server's IP flagged, and home-ISP behaviour got noticeably
+# worse while mobile stayed fine — the pattern you would expect if a dest lands
+# on a filter list.
+#
+# www.samsung.com was picked by measurement, not taste (`xray tls ping` on the
+# server): TLS 1.3, handshake succeeds both with and without SNI, and the name is
+# actually in the certificate's SAN list. www.nvidia.com failed that last check —
+# its cert covers it.nvidia.com and marketplace subdomains, not www — so REALITY
+# would have been detectable with it.
+#
+# When changing this, verify on the server first:
+#   xray tls ping <domain>
+# Expect two "Handshake succeeded", TLS 1.3, and the domain present in
+# "Cert's allowed domains". The playbook enforces the same check on every run.
+# Reverted to Apple after www.samsung.com measurably degraded things — on mobile
+# too, which rules out the home ISP and points at the dest itself (likely a slow
+# or distant edge for eu-west-1). Xray's startup warning about Apple targets
+# stands, but empirically this one performs.
+xray_reality_server_name: "swcdn.apple.com"
+xray_reality_dest: "swcdn.apple.com:443"
+# Force UseIPv4 so outbound resolution never leaks to unroutable IPv6 on Lightsail
+xray_dns_query_strategy: "UseIPv4"
+xray_port: 443
+xray_cert_path: "/etc/letsencrypt/live/{{ domain }}/fullchain.pem"
+xray_key_path: "/etc/letsencrypt/live/{{ domain }}/privkey.pem"
+# Only used when xray_tls is true — REALITY borrows swcdn.apple.com's handshake
+# and issues no certificate of its own, so nothing reads this today. Kept as a
+# placeholder rather than a real address: it is the one piece of personal data
+# the repo would otherwise carry, for a code path that never runs.
+#
+# Put a real, monitored address here before switching to xray_tls — Let's Encrypt
+# sends expiry warnings to it, and a bounced address means a silently expired
+# certificate.
+certbot_email: admin@{{ route53_zone_name }}
+xray_loglevel: "warning"
+
+# Access logging is off on purpose.
+#
+# The access log records which client went to which address and when — a map of
+# everyone's browsing, in plaintext, on a box whose whole reason to exist is
+# privacy. Seizing or compromising the server would hand over all six users'
+# activity at once. Rotation does not fix that; it only bounds how far back the
+# record goes.
+#
+# The error log stays: it records failures without destinations, which is what
+# you actually need when something breaks.
+#
+# To debug a connection problem, point this at a file temporarily, re-run with
+#   -e xray_access_log=/var/log/xray/access.log
+# and set it back to "none" afterwards.
+xray_access_log: "none"
+xray_error_log: "/var/log/xray/error.log"
+xray_dns_upstream: "https+local://1.1.1.1/dns-query"
+xray_domain_strategy: "IPIfNonMatch"
+xray_enable_bbr: true
+
+
+# Pin the Xray release. Empty string = install whatever is latest (not advised:
+# an upstream CLI/config change can then break an unrelated re-run).
+#
+# 26.3.27 is both the current latest and a version verified against this repo:
+# `xray -test` accepts the rendered REALITY config, and the `xray x25519` output
+# format matches what roles/ssm/tasks/reality.yml parses. That parser has already
+# been broken once by an upstream rename ("Public key:" -> "Password (PublicKey):"),
+# which is exactly what pinning prevents from happening mid-deploy.
+#
+# When bumping: run the playbook, and if key parsing fails, compare the new
+# `xray x25519` output against the spellings listed in reality.yml.
+xray_version: "26.3.27"
+
+# Xray clients come from the single `users` roster above.
+xray_client_flow: "xtls-rprx-vision"
+
+# Caddy
+caddy_port: 8080
+caddy_static_dir: "/var/www/fallback"
+
+# DoH resolver for WireGuard clients (roles/cloudflared — dnscrypt-proxy).
+#
+# cloudflared is gone: Cloudflare removed `proxy-dns` in 2026.2.0 over a
+# vulnerability in its DNS library, so the binary now exits immediately and
+# there is no version to pin forward to. dnscrypt-proxy is packaged in Debian
+# and additionally rotates between resolvers.
+#
+# Port and upstreams are in roles/cloudflared/defaults/main.yml.
+doh_port: 5053
+
+# Route 53
+#
+# The zone is looked up by name at run time (route53_zone_name is set in the
+# ADDRESS section above). The previous hard-coded id pointed at a zone that no
+# longer exists — a constant that rots silently the moment the domain changes,
+# and then fails deep into the run instead of up front.
+#
+# Optional override: set an id to skip the lookup (e.g. two accounts hold zones
+# with the same name). Empty means "resolve from route53_zone_name".
+route53_zone_id: ""
+
+# Low TTL on purpose: an IP rotation after a block should propagate in minutes,
+# not hours. That is the operation this whole design exists for.
+route53_ttl: 60

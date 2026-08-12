@@ -1,0 +1,17 @@
+- name: Create Certbot account key directory if not exists
+  file:
+    path: /etc/letsencrypt
+    state: directory
+    mode: '0755'
+
+- name: Create Certbot archive directory if not exists
+  file:
+    path: /etc/letsencrypt/archive
+    state: directory
+    mode: '0755'
+
+- name: Create Certbot live directory if not exists
+  file:
+    path: /etc/letsencrypt/live
+    state: directory
+    mode: '0755'

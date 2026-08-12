@@ -1,0 +1,10 @@
+- name: Check if Xray is already installed
+  tags: xray
+  stat:
+    path: "{{ xray_binary_path | default('/usr/local/bin/xray') }}"
+  register: xray_stat
+
+- name: Set install_xray flag
+  tags: xray
+  set_fact:
+    xray_free: "{{ not xray_stat.stat.exists }}"

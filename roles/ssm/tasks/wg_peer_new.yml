@@ -1,0 +1,48 @@
+# Create one WireGuard peer: keypair + the lowest free address in the subnet.
+# Caller passes: peer_name. Accumulates into wg_peers_new / wg_used_octets.
+
+- name: "WGPEERS | generate private key for {{ peer_name }}"
+  command: "{{ wg_bin }} genkey"
+  register: peer_privkey
+  changed_when: true
+  no_log: true
+
+- name: "WGPEERS | derive public key for {{ peer_name }}"
+  shell: printf '%s' '{{ peer_privkey.stdout | trim }}' | {{ wg_bin }} pubkey
+  register: peer_pubkey
+  changed_when: false
+  no_log: true
+
+# Lowest free host address, so a revoked peer's address is reused rather than
+# the subnet slowly running out.
+- name: "WGPEERS | compute the free address pool for {{ peer_name }}"
+  set_fact:
+    wg_free_octets: >-
+      {{ range(wg_peer_octet_start | int, (wg_peer_octet_max | int) + 1) | list
+         | difference(wg_used_octets | map('int') | list) }}
+
+# Checked before allocating: `first` on an empty pool yields Undefined, which
+# would surface as a confusing template error instead of this message.
+- name: "WGPEERS | fail if the subnet is exhausted"
+  fail:
+    msg: >-
+      No free address left in {{ wg_server_address }} for peer '{{ peer_name }}'.
+      Widen wg_server_address (a /27 holds 30 hosts) or revoke unused users.
+  when: wg_free_octets | length == 0
+
+- name: "WGPEERS | allocate an address for {{ peer_name }}"
+  set_fact:
+    peer_octet: "{{ wg_free_octets | first }}"
+
+- name: "WGPEERS | record {{ peer_name }}"
+  set_fact:
+    wg_used_octets: "{{ wg_used_octets + [peer_octet | int] }}"
+    wg_peers_new: >-
+      {{ wg_peers_new + [{
+           'name': peer_name,
+           'octet': peer_octet | int,
+           'allowed_ips': wg_peer_ip_base ~ '.' ~ peer_octet ~ '/32',
+           'private_key': peer_privkey.stdout | trim,
+           'public_key': peer_pubkey.stdout | trim
+         }] }}
+  no_log: true

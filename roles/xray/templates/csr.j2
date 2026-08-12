@@ -1,0 +1,17 @@
+[ req ]
+distinguished_name = req_distinguished_name
+req_extensions     = v3_req
+prompt             = no
+
+[ req_distinguished_name ]
+CN = {{ acme_cert_cn }}
+
+[ v3_req ]
+keyUsage = keyEncipherment, dataEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = @alt_names
+
+[ alt_names ]
+{% for dns in acme_cert_alt_names %}
+DNS.{{ loop.index }} = {{ dns }}
+{% endfor %}

@@ -1,0 +1,27 @@
+# Reusable: read one SSM parameter into the `ssm_value` fact.
+# Sets ssm_value to '' when the parameter does not exist yet (first run).
+#
+# Caller passes: ssm_name
+#
+# The AWS call is delegated to the control node, so the VPS never needs
+# AWS credentials of its own.
+
+- name: "SSM | read {{ ssm_name }}"
+  command: >
+    aws {{ aws_cli_profile }} ssm get-parameter
+    --name {{ ssm_name }}
+    --with-decryption
+    --region {{ aws_region }}
+    --query Parameter.Value
+    --output text
+  register: ssm_read_result
+  failed_when: false
+  changed_when: false
+  delegate_to: localhost
+  become: false
+  no_log: true
+
+- name: "SSM | set ssm_value fact"
+  set_fact:
+    ssm_value: "{{ ssm_read_result.stdout | trim if ssm_read_result.rc == 0 else '' }}"
+  no_log: true

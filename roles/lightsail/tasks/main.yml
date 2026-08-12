@@ -1,0 +1,151 @@
+
+- block:
+
+    # Tagged `always`: read-only lookups that every run needs in order to know
+    # which host to talk to. Without them a targeted run (--tags users) would
+    # resolve no host at all and silently do nothing.
+    - name: Check if instance already exists
+      tags: always
+      shell: >
+        aws {{ aws_cli_profile }} lightsail get-instance
+        --instance-name {{ lightsail_instance_name }} 2>/dev/null
+      register: instance_check
+      failed_when: false
+      changed_when: false
+      delegate_to: localhost
+    - name: Create a new Lightsail instance
+      tags: lightsail
+      when: instance_check.rc != 0
+      shell: >
+        aws {{ aws_cli_profile }} lightsail create-instances
+        --instance-names {{ lightsail_instance_name }}
+        --availability-zone {{ lightsail_region }}a
+        --blueprint-id debian_12
+        --bundle-id {{ lightsail_bundle_id }}
+        --key-pair-name {{ lightsail_key_pair_name }}
+        --user-data '#!/bin/bash
+        apt update && apt install -y python3'
+        --tags key=Name,value={{ lightsail_instance_name }}
+      register: ls_result
+      changed_when: "'instanceName' in ls_result.stdout"
+      delegate_to: localhost
+
+    - name: Wait for instance to be running
+      tags: lightsail
+      shell: >
+        aws {{ aws_cli_profile }} lightsail get-instance-state
+        --instance-name {{ lightsail_instance_name }}
+        --query 'state.name'
+        --output text
+      register: instance_state
+      until: instance_state.stdout == "running"
+      when: instance_check.rc != 0
+      retries: 30
+      delay: 10
+      delegate_to: localhost
+
+    - name: Get instance public IP
+      tags: always
+      shell: >
+        aws {{ aws_cli_profile }} lightsail get-instance
+        --instance-name {{ lightsail_instance_name }}
+        --query 'instance.publicIpAddress'
+        --output text
+      register: instance_ip
+      # Reading an address changes nothing.
+      changed_when: false
+      delegate_to: localhost
+
+    - name: Set server_ip fact
+      set_fact:
+        server_ip: "{{ instance_ip.stdout }}"
+      delegate_to: localhost
+      tags: always
+
+    - name: Add extra public ports
+      set_fact:
+        public_ports_list: "{{ public_ports_list + extra_ports }}"
+      when: enable_extra_rules
+
+    # Read first so the run can report what it actually changed, and so adding a
+    # port to public_ports_list does not silently do nothing.
+    - name: Read currently open ports
+      tags: lightsail
+      command: >
+        aws {{ aws_cli_profile }} lightsail get-instance-port-states
+        --instance-name {{ lightsail_instance_name }}
+        --query "portStates[?state=='open'].[protocol,fromPort,toPort]"
+        --output json
+        --region {{ lightsail_region }}
+      register: open_ports_raw
+      changed_when: false
+      failed_when: false
+      delegate_to: localhost
+
+    - name: Index the open ports
+      tags: lightsail
+      set_fact:
+        open_ports_now: >-
+          {{ (open_ports_raw.stdout | default('[]') | from_json)
+             | map('join', '/') | list }}
+
+    # Deliberately NOT gated on "instance was just created": a port added to
+    # public_ports_list has to open on the next run too, otherwise the service
+    # listens but nothing reaches it from outside — and that looks like a broken
+    # service rather than a firewall.
+    #
+    # open-instance-public-ports is additive, so removing an entry from the list
+    # does NOT close the port; close those by hand:
+    #   aws lightsail close-instance-public-ports --instance-name <name> \
+    #     --port-info fromPort=N,toPort=N,protocol=tcp
+    # The declarative alternative (put-instance-public-ports) is avoided on
+    # purpose: it closes everything absent from the list, and 22/80 are opened by
+    # Lightsail itself and intentionally not tracked here — one run would lock
+    # SSH out of the instance.
+    - name: Open public ports
+      tags: lightsail
+      command: >
+        aws {{ aws_cli_profile }} lightsail open-instance-public-ports
+        --instance-name {{ lightsail_instance_name }}
+        --port-info fromPort={{ item.from_port }},toPort={{ item.to_port }},protocol={{ item.protocol }}
+        --region {{ lightsail_region }}
+      loop: "{{ public_ports_list }}"
+      loop_control:
+        label: "{{ item.protocol }}/{{ item.from_port }}"
+      when: (item.protocol ~ '/' ~ item.from_port ~ '/' ~ item.to_port) not in open_ports_now
+      delegate_to: localhost
+
+    - name: Report the public port set
+      tags: lightsail
+      debug:
+        msg: >-
+          Public ports requested: {{ public_ports_list
+            | map(attribute='protocol') | zip(public_ports_list | map(attribute='from_port'))
+            | map('join', '/') | join(', ') }}
+          | already open before this run: {{ open_ports_now | join(', ') if (open_ports_now | length) > 0 else 'none' }}
+
+    - name: Add to dynamic inventory as [vps]
+      tags: always
+      add_host:
+        name: "{{ lightsail_instance_name }}"
+        ansible_host: "{{ server_ip }}"
+        ansible_user: "{{ lightsail_ssh_user }}"
+        ansible_ssh_private_key_file: "{{ lightsail_ssh_key_path }}"
+        groups: vps
+      # add_host only populates in-memory inventory for this run; nothing on any
+      # machine is touched, so reporting changed is noise.
+      changed_when: false
+      delegate_to: localhost
+
+    - name: Wait for SSH to be available
+      tags: lightsail
+      when: instance_check.rc != 0
+      wait_for:
+        host: "{{ instance_ip.stdout }}"
+        port: 22
+        state: started
+        timeout: 300
+      delegate_to: localhost
+
+  when: install_lightsail
+  tags: always

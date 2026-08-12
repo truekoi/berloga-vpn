@@ -1,0 +1,16 @@
+[Unit]
+Description=Clamp TCP MSS so full-size segments survive the path to the internet
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# -D first so re-running never stacks duplicate rules; it fails harmlessly when
+# the rule is not there yet, hence the leading dash.
+ExecStart=-/usr/sbin/iptables -t mangle -D POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss {{ mss_clamp_value }}
+ExecStart=/usr/sbin/iptables -t mangle -A POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss {{ mss_clamp_value }}
+ExecStop=-/usr/sbin/iptables -t mangle -D POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss {{ mss_clamp_value }}
+
+[Install]
+WantedBy=multi-user.target

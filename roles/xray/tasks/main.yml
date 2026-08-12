@@ -1,0 +1,252 @@
+- block:
+
+    - import_tasks: bbr_tuning.yml
+      when: xray_enable_bbr
+
+    # Applies to the whole host, not just Xray: WireGuard traffic leaves through
+    # the same interface and hits the same 9001-vs-1500 mismatch.
+    - import_tasks: mss_clamp.yml
+      tags: [xray, users]
+
+    - name: Ensure log directory exists
+      file:
+        path: /var/log/xray
+        state: directory
+        mode: '0755'
+
+    # Pin the release: an unpinned installer means an upstream change can alter
+    # CLI output (see roles/ssm/tasks/reality.yml) or config semantics on an
+    # otherwise unrelated run.
+    - name: Install Xray
+      shell: >
+        bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install
+        -u root {{ ('--version ' ~ xray_version) if (xray_version | default('')) | length > 0 else '' }}
+      args:
+        creates: /usr/local/bin/xray
+
+    # Client roster/UUIDs come from the ssm role, which already ran in this play.
+
+
+    - block:
+    #- name: Get installed Certbot version (APT)
+    #  shell: certbot --version | awk '{print $2}'
+    #  register: certbot_version_check
+    #  ignore_errors: true
+    #  changed_when: false
+
+    #- name: Set current Certbot version fact
+    #  set_fact:
+    #    certbot_current_version: "{{ certbot_version_check.stdout }}"
+    #  when: certbot_version_check.rc == 0
+
+    #- name: Determine if Certbot needs update
+    #  set_fact:
+    #    certbot_needs_update: "{{ certbot_current_version != certbot_desired_version }}"
+        - import_tasks: folder_prepare.yml
+
+        - name: Install Certbot and dependencies
+          apt:
+            name:
+              - certbot
+              #- python3-certbot
+            state: present
+            update_cache: yes
+          #when: certbot_needs_update
+
+        #- name: Check if Certbot account directory exists
+        #  stat:
+        #    path: /etc/letsencrypt/accounts
+        #  register: certbot_account_dir
+        #  become: true
+
+        #- name: Generate Certbot account key if not exists
+        #  shell: certbot register --email {{ certbot_email }} --no-eff-email --agree-tos
+        #  args:
+        #    creates: /etc/letsencrypt/accounts/acme-v02.api.letsencrypt.org/directory
+        #  when: not certbot_account_dir.stat.exists
+        #  become: true
+
+        - name: Obtain TLS certificate with Certbot
+          command: >
+            certbot certonly --standalone
+            --non-interactive --agree-tos
+            --email {{ certbot_email }}
+            --domains {{ domain }}
+            --work-dir /var/lib/certbot
+            --logs-dir /var/log/certbot
+          args:
+            creates: "{{ xray_cert_path }}"
+          register: cert_result
+
+        - name: Set certificate permissions
+          file:
+            path: "{{ item }}"
+            owner: nobody
+            group: nogroup
+            mode: '0755'
+          loop:
+            - "{{ xray_cert_path }}"
+            - "{{ xray_key_path }}"
+          when: cert_result.changed
+          become: true
+
+        - name: Ensure Certbot renewal timer is enable
+          systemd:
+            name: certbot.timer
+            enabled: yes
+            state: started
+          become: true
+
+        - name: Deploy xray.tls config
+          template:
+            src: xray.tls.j2
+            dest: /usr/local/etc/xray/config.json
+            # Same reasoning as the REALITY config below: client UUIDs are
+            # credentials and must not be world-readable.
+            owner: root
+            group: root
+            mode: '0600'
+          notify: Restart Xray
+          become: true
+
+        - name: Ensure Xray service is enabled and started
+          systemd:
+            name: xray
+            enabled: yes
+            state: started
+          become: true
+
+        - name: Show all VLESS links
+          debug:
+            msg: "{{ 
+              (
+                'vless://' ~ item.id ~ '@' ~ domain ~ ':443' ~
+                '?encryption=none' ~
+                '&security=tls' ~
+                '&type=tcp' ~
+                '&flow=' ~ item.flow ~
+                '&alpn=h2' ~
+                '&sni=' ~ domain ~
+                '#' ~ item.email ~ '-tls'
+              ) | replace(' ', '') | trim 
+            }}"
+          loop: "{{ xray_clients }}"
+          loop_control:
+            label: "{{ item.email }}"
+
+      when: xray_tls
+      tags: xray
+
+
+    - block:
+        # What REALITY actually requires of the dest: it must complete a TLS 1.3
+        # handshake for our SNI, and the certificate it returns must cover that
+        # name. `xray tls ping` reports no ALPN, so HTTP/2 cannot be asserted
+        # here — it is a property of the dest worth checking by hand once when
+        # choosing a domain, not on every run.
+        - name: Validate REALITY dest completes a TLS 1.3 handshake for the SNI
+          command: "xray tls ping {{ xray_reality_server_name }}"
+          register: reality_ping
+          changed_when: false
+          failed_when: >
+            reality_ping.rc != 0 or
+            'TLS 1.3' not in reality_ping.stdout or
+            'Handshake succeeded' not in reality_ping.stdout or
+            xray_reality_server_name not in
+              (reality_ping.stdout | regex_search("Pinging with SNI[\s\S]*") | default('', true))
+
+        - name: Show REALITY dest handshake result
+          debug:
+            var: reality_ping.stdout_lines
+
+        # The REALITY key pair is persisted in SSM, not in this repo, so
+        # re-creating the instance after an IP block does not invalidate any
+        # client link that has already been handed out.
+        - name: Resolve REALITY identity from SSM (generate on first run only)
+          include_role:
+            name: ssm
+            tasks_from: reality
+            # Without apply the identity tasks are filtered out under --tags and
+            # reality_public_key never gets set, so the link-building task below
+            # fails on an undefined variable.
+            apply:
+              tags: [xray, users]
+          tags: [xray, users]
+
+        - name: Deploy xray.reality config
+          template:
+            src: xray.reality.j2
+            dest: /usr/local/etc/xray/config.json
+            # 0600, not 0644: this file holds the REALITY private key and every
+            # client UUID — the UUID *is* the credential. World-readable means
+            # any local account can lift working access for all six users. Xray
+            # runs as root, so nothing else needs to read it.
+            owner: root
+            group: root
+            mode: '0600'
+          notify: Restart Xray
+          become: true
+          tags: [xray, users]
+
+        - name: Ensure Xray service is enabled and started
+          systemd:
+            name: xray
+            enabled: yes
+            state: started
+          become: true
+
+        # Built once into a fact, then published to SSM. Deliberately not printed
+        # in full — see the task at the end of this block.
+        - name: Build ready-to-paste REALITY links
+          tags: [xray, users]
+          set_fact:
+            # The transport-specific part differs in two ways, and both must match
+            # the server or the handshake fails: xhttp carries a path and no flow,
+            # tcp carries Vision and no path.
+            xray_links: >-
+              {{ (xray_links | default([])) + [{
+                   'name': item.name,
+                   'url': ('vless://' ~ item.id ~ '@' ~ domain ~ ':' ~ xray_port ~
+                           '?encryption=none' ~
+                           '&security=reality' ~
+                           '&type=' ~ (xray_transport | default('tcp')) ~
+                           ((('&path=' ~ (xray_xhttp_path | urlencode) ~
+                              '&mode=' ~ (xray_xhttp_mode | default('auto')))
+                             if (xray_transport | default('tcp')) == 'xhttp'
+                             else ('&flow=' ~ item.flow))) ~
+                           '&sni=' ~ xray_reality_server_name ~
+                           '&fp=chrome' ~
+                           '&pbk=' ~ reality_public_key ~
+                           '&sid=' ~ reality_short_id ~
+                           '&spx=%2F' ~
+                           '#' ~ item.name) | replace(' ', '') | trim
+                 }] }}
+          loop: "{{ xray_clients }}"
+          loop_control:
+            label: "{{ item.name }}"
+
+        # Names only. A vless:// link embeds the client UUID, which is the entire
+        # credential — printing it puts working access into the terminal
+        # scrollback and into the logs of whatever runs the playbook. The links
+        # are in SSM, which is the point of storing them there; fetch on demand
+        # with the command below rather than leaving copies lying around.
+        - name: Report which clients have links published
+          tags: [xray, users]
+          debug:
+            msg: >-
+              {{ xray_links | length }} vless links published to
+              {{ ssm_prefix }}/clients/<name>/vless
+              — {{ xray_links | map(attribute='name') | join(', ') }}.
+              Fetch one with:
+              aws {{ aws_cli_profile }} ssm get-parameter --name
+              {{ ssm_prefix }}/clients/<name>/vless
+              --with-decryption --query Parameter.Value --output text --region {{ lightsail_region }}
+
+      when: xray_reality
+      tags: xray
+
+  # Block tags cascade to every child, so `users` must NOT live here — it is set
+  # per task, on just the ones a user add/revoke needs (identity + config +
+  # links). That is what keeps --tags users from reinstalling packages.
+  when: install_xray
+  tags: xray

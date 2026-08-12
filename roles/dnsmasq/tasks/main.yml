@@ -1,0 +1,80 @@
+
+- block:
+
+    - name: Install dnsmasq
+      apt:
+        name: dnsmasq
+        state: present
+        update_cache: yes
+
+    - name: Stop systemd-resolved (to free port 53)
+      systemd:
+        name: systemd-resolved
+        state: stopped
+        enabled: no
+
+    # systemd-resolved leaves /etc/resolv.conf as a symlink into /run, which
+    # `copy` would follow and write through instead of replacing. So the symlink
+    # is removed — but only when it *is* a symlink. Deleting unconditionally made
+    # both this and the task below report changed on every single run, and briefly
+    # left the box with no resolver at all in between.
+    - name: Check what /etc/resolv.conf currently is
+      stat:
+        path: /etc/resolv.conf
+      register: resolv_conf
+
+    - name: Remove /etc/resolv.conf when it is a symlink
+      file:
+        path: /etc/resolv.conf
+        state: absent
+        force: yes
+      when: resolv_conf.stat.islnk | default(false)
+
+    - name: Create static /etc/resolv.conf pointing to localhost
+      copy:
+        dest: /etc/resolv.conf
+        content: "nameserver 127.0.0.1\n"
+        owner: root
+        group: root
+        mode: '0644'
+
+
+    - name: Configure dnsmasq to forward to cloudflared
+      block:
+        - name: Ensure dnsmasq settings exist
+          lineinfile:
+            path: /etc/dnsmasq.conf
+            regexp: '^{{ item.regexp }}'
+            line: '{{ item.line }}'
+            state: present
+          # No 0.0.0.0 here, deliberately. It made dnsmasq listen on the public
+          # interface as well, which turns the box into an open DNS resolver the
+          # moment port 53 is reachable — the classic DNS amplification relay.
+          # Only the loopback and the WireGuard address are wanted; clients get
+          # DNS = 10.10.10.1 through the tunnel and never touch the public one.
+          #
+          # bind-dynamic rather than bind-interfaces: the WireGuard interface may
+          # not exist yet when dnsmasq starts (it is a separate unit, and after a
+          # reboot the order is not guaranteed). bind-interfaces would make the
+          # daemon fail to start on a missing address; bind-dynamic binds as
+          # interfaces appear.
+          loop:
+            - { regexp: "no-resolv", line: "no-resolv" }
+            - { regexp: "server", line: "server=127.0.0.1#{{ doh_port }}" }
+            - {
+                regexp: "listen-address",
+                line: "listen-address=127.0.0.1,{{ wg_server_address | regex_replace('/.*', '') }}"
+              }
+            - { regexp: "bind-dynamic", line: "bind-dynamic" }
+          notify: Restart dnsmasq
+
+    - name: Enable and start dnsmasq
+      systemd:
+        name: dnsmasq
+        enabled: yes
+        state: started
+
+
+  when: install_dnsmasq
+  tags: dnsmasq
+

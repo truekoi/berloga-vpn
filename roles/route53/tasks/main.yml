@@ -1,0 +1,96 @@
+- block:
+
+    - name: Ensure AWS Route 53 module dependencies are installed
+      pip:
+        name: boto3
+        state: present
+      delegate_to: localhost
+      become: false
+
+    # --- Resolve the hosted zone -------------------------------------------
+
+    - name: Look up the hosted zone by name
+      command: >
+        aws {{ aws_cli_profile }} route53 list-hosted-zones-by-name
+        --dns-name {{ route53_zone_name }}
+        --max-items 1
+        --query 'HostedZones[0].[Name,Id]'
+        --output text
+      register: r53_lookup
+      changed_when: false
+      delegate_to: localhost
+      become: false
+      when: (route53_zone_id | length) == 0
+
+    # list-hosted-zones-by-name returns the next zone alphabetically when there
+    # is no exact match — it does NOT fail. Without this check a typo or a
+    # missing zone would quietly write records into somebody else's domain.
+    - name: Fail if the zone does not exist in this account
+      fail:
+        msg: >-
+          No Route53 hosted zone named '{{ route53_zone_name }}' in account
+          {{ aws_profile | default('default') }}. The lookup returned
+          '{{ (r53_lookup.stdout.split() | first) | default('nothing') }}' instead.
+          Create the zone, fix route53_zone_name, or set route53_zone_id explicitly.
+      when:
+        - (route53_zone_id | length) == 0
+        - (r53_lookup.stdout | trim | length) == 0 or
+          (r53_lookup.stdout.split() | first) != (route53_zone_name ~ '.')
+
+    - name: Set the resolved zone id
+      set_fact:
+        route53_zone_id_effective: >-
+          {{ route53_zone_id if (route53_zone_id | length) > 0
+             else (r53_lookup.stdout.split() | last | regex_replace('^/hostedzone/', '')) }}
+
+# The FQDN is assembled from route53_zone_name + subdomain, so it is inside the
+    # zone by construction. This still catches a hand-set `domain` override.
+    - name: Verify the record belongs to this zone
+      assert:
+        that:
+          - domain == route53_zone_name or domain.endswith('.' ~ route53_zone_name)
+        fail_msg: >-
+          domain '{{ domain }}' is not inside zone '{{ route53_zone_name }}',
+          so the record could never resolve. Fix one of the two.
+        quiet: true
+
+    - name: Show the resolved DNS target
+      debug:
+        msg: "Route53: {{ domain }} -> {{ server_ip }} (zone {{ route53_zone_name }}, id {{ route53_zone_id_effective }}, ttl {{ route53_ttl }})"
+
+    # --- Records ------------------------------------------------------------
+
+    - name: Update or create Route 53 A record
+      amazon.aws.route53:
+        # boto3 resolves credentials on its own, so the profile must be passed
+        # explicitly here too — otherwise DNS could target a different account
+        # than the CLI calls do.
+        profile: "{{ aws_profile if (aws_profile | length > 0) else omit }}"
+        state: present
+        hosted_zone_id: "{{ route53_zone_id_effective }}"
+        record: "{{ domain }}"
+        type: A
+        value: "{{ server_ip }}"
+        ttl: "{{ route53_ttl }}"
+        overwrite: yes
+        wait: true
+      delegate_to: localhost
+      become: false
+
+    - name: Update or create Route 53 CNAME record
+      amazon.aws.route53:
+        profile: "{{ aws_profile if (aws_profile | length > 0) else omit }}"
+        state: present
+        hosted_zone_id: "{{ route53_zone_id_effective }}"
+        record: "www.{{ domain }}"
+        type: CNAME
+        value: "{{ domain }}"
+        ttl: "{{ route53_ttl }}"
+        overwrite: yes
+        wait: true
+      delegate_to: localhost
+      become: false
+      when: route53_create_www | bool
+
+  when: install_route53
+  tags: route53

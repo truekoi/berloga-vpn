@@ -1,0 +1,24 @@
+# 1. HTTPS redirect for a subdomain
+http://{{ domain }} {
+  redir https://{host}{uri}
+}
+
+# 2. Local-only site on 127.0.0.1:8080
+http://{{ domain }}:{{ caddy_port }} {
+  root * {{ caddy_static_dir }}
+  file_server
+
+  handle_path / {
+    try_files /index.html
+  }
+
+  handle {
+    try_files /404.html =404
+    file_server
+  }
+
+  header {
+    Strict-Transport-Security "max-age=63072000"
+  }
+
+}

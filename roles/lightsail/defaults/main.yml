@@ -1,0 +1,10 @@
+lightsail_region: "eu-west-1"  # Adjust to your region
+lightsail_instance_name: "xray-vpn-instance"
+lightsail_bundle_id: "nano_3_0"  # Smallest plan, adjust as needed
+lightsail_key_pair_name: "vpn-key"  # Pre-created in Lightsail
+lightsail_ssh_user: "ubuntu"
+lightsail_ssh_key_path: "~/.ssh/vpn-key"  # Local path to your key
+public_ports_list:
+  - { from_port: 22, to_port: 22, protocol: tcp }
+  - { from_port: 8080, to_port: 8080, protocol: tcp }
+  - { from_port: 443, to_port: 443, protocol: tcp }

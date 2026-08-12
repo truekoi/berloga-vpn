@@ -1,0 +1,3 @@
+caddy_port: 8080
+caddy_static_dir: "/var/www/fallback"
+caddy_skip_update: false

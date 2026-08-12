@@ -1,0 +1,16 @@
+# Entry point for the ssm role.
+#
+# Only the parts that need nothing from the target host run here, so this role
+# can go first in the play. The identities that require a binary on the box are
+# pulled in by the owning role once that binary exists:
+#
+#   xray role      -> include_role: { name: ssm, tasks_from: reality }
+#   wireguard role -> include_role: { name: ssm, tasks_from: wireguard }
+#
+# Both entry points are get-or-create: generate once, then reuse from SSM
+# forever, so re-creating the instance never invalidates issued credentials.
+
+- name: SSM | resolve Xray client roster and UUIDs
+  include_tasks: clients.yml
+  when: ssm_manage_xray | bool
+  tags: [ssm, xray, users]

@@ -1,0 +1,100 @@
+# Publish ready-to-paste client configs to SSM, one parameter per user.
+#
+# The other parameters in this namespace store *identity* — the raw material a
+# rebuild needs. These store the finished artefact, so handing someone access is
+# "open the parameter, copy, send" instead of assembling a file by hand:
+#
+#   {{ ssm_prefix }}/clients/<user>/vless        a vless:// link
+#   {{ ssm_prefix }}/clients/<user>/amneziawg    a complete .conf file
+#
+# Written only when the value actually changed. put-parameter --overwrite always
+# creates a new version even when the value is identical, and SSM keeps a bounded
+# number of versions per parameter — re-running the playbook would otherwise burn
+# through that budget for no reason.
+
+- name: PUBLISH | read what is already stored for clients
+  command: >
+    aws {{ aws_cli_profile }} ssm get-parameters-by-path
+    --path {{ ssm_prefix }}/clients
+    --recursive --with-decryption
+    --query "Parameters[].[Name,Value]"
+    --output json
+    --region {{ aws_region }}
+  register: published_raw
+  changed_when: false
+  failed_when: false
+  delegate_to: localhost
+  become: false
+  no_log: true
+
+- name: PUBLISH | index stored values by parameter name
+  set_fact:
+    published_map: >-
+      {{ dict(_rows | map(attribute=0) | zip(_rows | map(attribute=1))) }}
+  vars:
+    _rows: "{{ (published_raw.stdout | default('[]') | from_json) if published_raw.rc == 0 else [] }}"
+  no_log: true
+
+# Both protocols are published by the same two tasks: build one list of
+# {name, value} and loop it, rather than duplicating the write logic per kind.
+- name: PUBLISH | assemble the set of artefacts to store
+  set_fact:
+    publish_queue: >-
+      {{ (xray_links | default([]) | map('combine', {'kind': 'vless'}) | list)
+         + (wg_client_configs | default([])
+            | map('combine', {'kind': 'amneziawg'}) | list) }}
+  no_log: true
+
+- name: PUBLISH | store client configs that changed
+  command: >
+    aws {{ aws_cli_profile }} ssm put-parameter
+    --name {{ ssm_prefix }}/clients/{{ item.name }}/{{ item.kind }}
+    --type SecureString
+    --key-id {{ ssm_kms_key_id }}
+    --value {{ (item.url | default(item.config)) | quote }}
+    --overwrite
+    --region {{ aws_region }}
+  loop: "{{ publish_queue }}"
+  loop_control:
+    label: "{{ item.name }}/{{ item.kind }}"
+  when: >-
+    published_map[ssm_prefix ~ '/clients/' ~ item.name ~ '/' ~ item.kind] | default('')
+    != (item.url | default(item.config))
+  delegate_to: localhost
+  become: false
+  no_log: true
+
+# A revoked user's credentials must not outlive them here either: the roster
+# tasks already drop them from the identity parameters, so leaving a readable
+# vless:// link behind would quietly keep working access on file.
+#
+# Keyed on `users` — NOT on what this run happens to have published. A targeted
+# run (--tags users, or a stack with only one of the two protocols installed)
+# builds a partial publish_queue, and deleting everything absent from it wipes
+# the other protocol's configs for people who were never revoked. That is
+# recoverable, since these are derived from the identity parameters, but it
+# silently destroys what someone may be about to hand out.
+- name: PUBLISH | select published configs belonging to nobody on the roster
+  set_fact:
+    publish_stale: >-
+      {{ published_map.keys() | list
+         | reject('search', '^' ~ (ssm_prefix | regex_escape) ~ '/clients/('
+                  ~ (users | map('regex_escape') | join('|')) ~ ')/')
+         | list }}
+
+- name: PUBLISH | delete published configs of revoked users
+  command: >
+    aws {{ aws_cli_profile }} ssm delete-parameter
+    --name {{ item }}
+    --region {{ aws_region }}
+  loop: "{{ publish_stale }}"
+  delegate_to: localhost
+  become: false
+
+- name: PUBLISH | report what is available for copy-paste
+  debug:
+    msg: >-
+      Ready-to-paste configs in SSM under {{ ssm_prefix }}/clients/:
+      {{ publish_queue | map(attribute='name') | unique | join(', ') }}
+      ({{ publish_queue | selectattr('kind', 'eq', 'vless') | list | length }} vless,
+      {{ publish_queue | selectattr('kind', 'eq', 'amneziawg') | list | length }} amneziawg)

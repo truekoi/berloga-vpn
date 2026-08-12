@@ -1,0 +1,11 @@
+- name: Check if WireGuard is already installed
+  tags: wireguard
+  command: which wg
+  register: wg_check
+  changed_when: false
+  failed_when: false
+
+- name: Set wireguard_free flag
+  tags: wireguard
+  set_fact:
+    wireguard_free: "{{ wg_check.rc == 0 }}"

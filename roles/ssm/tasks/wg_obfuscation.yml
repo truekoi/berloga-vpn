@@ -1,0 +1,135 @@
+# Get-or-create the AmneziaWG obfuscation profile (S1, S2, H1..H4).
+#
+# These values are part of the server identity, not cosmetics: every client must
+# use exactly the same ones, so regenerating them on each run would silently
+# break every peer. Hence the same get-or-create-in-SSM treatment as the keys.
+#
+# Jc/Jmin/Jmax are deliberately NOT here — the protocol allows them to differ
+# per peer, so they stay ordinary variables in the wireguard role defaults.
+
+- name: AWG | load obfuscation profile from SSM
+  include_tasks: read.yml
+  vars:
+    ssm_name: "{{ ssm_param_wg_obfuscation }}"
+
+- name: AWG | parse stored profile
+  set_fact:
+    wg_obfs_stored: "{{ (ssm_value | from_json) if (ssm_value | length) > 0 else {} }}"
+  no_log: true
+
+# Also regenerates when the stored profile predates the configured protocol
+# generation: a 1.0 profile has no S3/S4, and rendering a 2.0 config from it
+# would emit empty values rather than fail. I1 is checked for the same reason —
+# profiles generated before it was added carry S3/S4 but no decoy packet, and
+# would otherwise be kept forever.
+- name: AWG | decide whether to generate (missing, wrong generation, or forced)
+  set_fact:
+    wg_obfs_bootstrap: >-
+      {{ (wg_obfs_stored | length) == 0
+         or (ssm_regenerate | bool)
+         or ((wg_awg_version | int) >= 2
+             and not (wg_obfs_stored.keys() | list is superset(['S3', 'S4', 'I1']))) }}
+
+- name: AWG | warn that switching protocol generation re-issues every config
+  debug:
+    msg: >-
+      Stored obfuscation profile does not match AmneziaWG {{ wg_awg_version }}
+      (missing S3/S4). Generating a new profile — every AmneziaWG client config
+      must be re-issued; existing ones will fail to handshake.
+  when:
+    - (wg_obfs_stored | length) > 0
+    - not (ssm_regenerate | bool)
+    - wg_obfs_bootstrap | bool
+
+- name: AWG | warn that a forced regeneration breaks every peer
+  debug:
+    msg: >-
+      ssm_regenerate=true — new obfuscation profile. Every AmneziaWG client
+      config must be re-issued; old ones will fail to handshake.
+  when:
+    - ssm_regenerate | bool
+    - (wg_obfs_stored | length) > 0
+
+# Constraints enforced here, because violating them is not a startup error —
+# it silently produces a detectable tunnel:
+#   S1, S2 in 15..150 and S1+56 != S2 and S2+56 != S1
+#     (a WireGuard init packet is 148 bytes and a response 92; a 56-byte
+#      difference makes both padded packets the same size, which is a signature)
+#   H1..H4 in 5..2147483647, all four distinct
+#     (they replace WireGuard's fixed message types 1..4, so they must not
+#      collide with each other)
+#   S3 (cookie-reply junk) shares S1/S2's range — it rides on a rare packet type
+#     and costs nothing in steady state.
+#   S4 (transport junk) is added to EVERY data packet, so it comes out of the
+#     usable MTU. Kept smallest of all.
+#
+# Ranges are capped well below the protocol maximum on purpose. A known-working
+# 2.0 profile in the wild runs S1=61 S2=22 S3=56 S4=14, while sampling the full
+# 15..150 span gave us S1=133 S2=89 S3=150 S4=20 — every one of them near the
+# ceiling. Bigger junk buys no extra concealment (the point is that sizes are
+# unpredictable, not that they are large) and costs payload on every packet.
+#
+# I1 is the decoy packet sent before the handshake. It carries a well-formed DNS
+# query, so a DPI box watching the start of the flow sees a name lookup rather
+# than the opening of a tunnel. Without it the very first packet is already
+# obfuscated-but-unfamiliar UDP to an unusual port, which is exactly the shape
+# heuristics act on. Known-working 2.0 profiles in the wild set it; ours did not.
+- name: AWG | generate a new obfuscation profile
+  command: >
+    python3 -c "
+    import json, secrets;
+    r = lambda a, b: secrets.randbelow(b - a + 1) + a;
+    v = {{ wg_awg_version | int }};
+    S1 = r(15, 80);
+    S2 = next(s for s in iter(lambda: r(15, 80), None) if S1 + 56 != s and s + 56 != S1);
+    H = [];
+    [H.append(h) for _ in range(4) for h in [next(x for x in iter(lambda: r(5, 2147483647), None) if x not in H)]];
+    p = {'S1': S1, 'S2': S2, 'H1': H[0], 'H2': H[1], 'H3': H[2], 'H4': H[3]};
+    host = secrets.choice(['www.google.com','www.cloudflare.com','www.microsoft.com','www.apple.com','www.amazon.com']);
+    qname = b''.join(bytes([len(l)]) + l.encode() for l in host.split('.')) + b'\x00';
+    pkt = secrets.token_bytes(2) + bytes.fromhex('0100000100000000 0000'.replace(' ','')) + qname + bytes.fromhex('00010001');
+    p.update({'S3': r(15, 80), 'S4': r(8, 16), 'I1': '<b 0x' + pkt.hex() + '>'}) if v >= 2 else None;
+    print(json.dumps(p))
+    "
+  register: wg_obfs_generated
+  when: wg_obfs_bootstrap
+  changed_when: wg_obfs_bootstrap
+  delegate_to: localhost
+  become: false
+
+- name: AWG | persist profile to SSM
+  include_tasks: write.yml
+  vars:
+    ssm_name: "{{ ssm_param_wg_obfuscation }}"
+    ssm_put_value: "{{ wg_obfs_generated.stdout | trim }}"
+  when: wg_obfs_bootstrap
+
+- name: AWG | select the effective profile
+  set_fact:
+    wg_obfs: "{{ (wg_obfs_generated.stdout | from_json) if wg_obfs_bootstrap else wg_obfs_stored }}"
+
+- name: AWG | verify the profile satisfies the AmneziaWG constraints
+  assert:
+    that:
+      - wg_obfs.S1 | int >= 15 and wg_obfs.S1 | int <= 150
+      - wg_obfs.S2 | int >= 15 and wg_obfs.S2 | int <= 150
+      - (wg_obfs.S1 | int) + 56 != (wg_obfs.S2 | int)
+      - (wg_obfs.S2 | int) + 56 != (wg_obfs.S1 | int)
+      # Quoted: unquoted [..] would be parsed as a YAML list, not an expression.
+      - "[wg_obfs.H1, wg_obfs.H2, wg_obfs.H3, wg_obfs.H4] | unique | length == 4"
+      - wg_obfs.H1 | int >= 5 and wg_obfs.H2 | int >= 5
+      - wg_obfs.H3 | int >= 5 and wg_obfs.H4 | int >= 5
+      # AmneziaWG 2.0 only. S4 is bounded well below the MTU headroom because
+      # every data packet carries it.
+      - (wg_awg_version | int) < 2 or (wg_obfs.S3 is defined and wg_obfs.S4 is defined)
+      - (wg_awg_version | int) < 2 or (wg_obfs.S3 | int >= 15 and wg_obfs.S3 | int <= 150)
+      - (wg_awg_version | int) < 2 or (wg_obfs.S4 | int >= 1 and wg_obfs.S4 | int <= 32)
+    fail_msg: >-
+      The stored obfuscation profile violates the AmneziaWG constraints. It was
+      most likely hand-edited in SSM. Delete {{ ssm_param_wg_obfuscation }} and
+      re-run to generate a valid one (this re-issues all client configs).
+    quiet: true
+
+- name: AWG | report profile source (no values — they are shared secrets)
+  debug:
+    msg: "AmneziaWG obfuscation profile {{ 'generated and stored in SSM' if wg_obfs_bootstrap else 'restored from SSM' }}"

@@ -1,0 +1,126 @@
+{
+    "log": {
+        "loglevel": "{{ xray_loglevel }}",
+        "access": "{{ xray_access_log }}",
+        "error": "{{ xray_error_log }}"
+    },
+    "dns": {
+        "servers": [
+            "{{ xray_dns_upstream }}",
+            "localhost"
+        ],
+        "queryStrategy": "{{ xray_dns_query_strategy | default('UseIPv4') }}"
+    },
+    "routing": {
+        "domainStrategy": "{{ xray_domain_strategy }}",
+        "rules": [
+            {
+                "type": "field",
+                "ip": ["geoip:private"],
+                "outboundTag": "block"
+            },
+            {
+                "type": "field",
+                "protocol": ["bittorrent"],
+                "outboundTag": "block"
+            },
+            {
+                "type": "field",
+                "network": "udp",
+                "port": 443,
+                "outboundTag": "block"
+            },
+            {
+                "type": "field",
+                "domain": ["geosite:category-ads-all"],
+                "outboundTag": "block"
+            }
+        ]
+    },
+    "inbounds": [
+        {
+            "port": {{ xray_port }},
+            "protocol": "vless",
+            "settings": {
+                "clients": [
+                    {% for client in xray_clients %}
+                    {
+                        "id": "{{ client.id }}",
+                        {# Vision is a TCP-only flow control: it works on TLS records
+                           of a single long connection. XHTTP already splits the
+                           stream into short HTTP requests, so the two do not mix. #}
+                        {% if xray_transport | default('tcp') == 'tcp' %}
+                        "flow": "{{ client.flow }}",
+                        {% endif %}
+                        "level": {{ client.level }},
+                        "email": "{{ client.name }}"
+                    }{% if not loop.last %},{% endif %}
+                    {% endfor %}
+                ],
+                "decryption": "none"{% if install_caddy | default(false) %},
+                "fallbacks": [
+                    {
+                        "dest": {{ caddy_port }}
+                    }
+                ]{% endif %}
+
+            },
+            "sniffing": {
+                "enabled": true,
+                "destOverride": ["http", "tls", "quic"],
+                "routeOnly": true
+            },
+            "streamSettings": {
+                "network": "{{ xray_transport | default('tcp') }}",
+                "security": "reality",
+                "realitySettings": {
+                  "show": false,
+                  "dest": "{{ xray_reality_dest | default(xray_reality_server_name ~ ':443') }}",
+                  "xver": 0,
+                  "serverNames": {{ (xray_reality_server_names | default([xray_reality_server_name])) | to_json }},
+                  "privateKey": "{{ reality_private_key }}",
+                  "shortIds": ["", "{{ reality_short_id }}"]
+                }{% if xray_transport | default('tcp') == 'xhttp' %},
+                {# XHTTP carries the tunnel as a series of ordinary HTTP requests
+                   instead of one long-lived connection. That is what defeats the
+                   heuristic which throttles us: a single TLS session moving a
+                   large continuous volume is easy to spot, a stream of short
+                   requests looks like browsing. XMUX bounds how much any one
+                   connection carries before it is retired. #}
+                "xhttpSettings": {
+                    "path": "{{ xray_xhttp_path }}",
+                    "mode": "{{ xray_xhttp_mode | default('auto') }}",
+                    "xmux": {
+                        "maxConcurrency": "{{ xray_xhttp_max_concurrency | default('16-32') }}",
+                        "maxConnections": 0,
+                        "cMaxReuseTimes": "{{ xray_xhttp_max_reuse | default('64-128') }}",
+                        "hMaxRequestTimes": "{{ xray_xhttp_max_requests | default('800-900') }}",
+                        "hMaxReusableSecs": "{{ xray_xhttp_reusable_secs | default('1800-3000') }}"
+                    }
+                }{% endif %}
+
+            }
+        }
+    ],
+    "outbounds": [
+        {
+            "tag": "direct",
+            "protocol": "freedom",
+            "settings": {
+                "domainStrategy": "{{ xray_outbound_domain_strategy | default('UseIPv4') }}"
+            }
+        },
+        {
+            "tag": "block",
+            "protocol": "blackhole"
+        }
+    ],
+    "policy": {
+        "levels": {
+            "0": {
+                "handshake": 3,
+                "connIdle": 180
+            }
+        }
+    }
+}

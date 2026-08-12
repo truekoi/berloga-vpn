@@ -1,0 +1,19 @@
+# Peers are derived from the single `users` roster and stored in SSM: keypairs
+# and tunnel addresses are generated once, then reused. This replaces the old
+# generate/read/combine/cleanup chain, which required every peer's public key to
+# be pasted into group_vars by hand.
+#
+# Sets: wg_peers_with_keys
+
+- name: Resolve WireGuard peers from SSM
+  include_role:
+    name: ssm
+    tasks_from: wg_peers
+
+# S1/S2/H1..H4 must be identical on server and every client, so they are stored
+# identity too — not regenerated per run.
+- name: Resolve AmneziaWG obfuscation profile from SSM
+  include_role:
+    name: ssm
+    tasks_from: wg_obfuscation
+  when: wg_obfuscation | bool

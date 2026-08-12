@@ -1,0 +1,81 @@
+{
+    "log": {
+        "loglevel": "{{ xray_loglevel }}",
+        "access": "{{ xray_access_log }}",
+        "error": "{{ xray_error_log }}"
+    },
+    "dns": {
+        "servers": [
+            "{{ xray_dns_upstream }}",
+            "localhost"
+        ]
+    },
+    "routing": {
+        "domainStrategy": "{{ xray_domain_strategy }}",
+        "rules": [
+            {
+                "type": "field",
+                "ip": ["geoip:private"],
+                "outboundTag": "block"
+            },
+            {
+                "type": "field",
+                "ip": ["geoip:cn"],
+                "outboundTag": "block"
+            },
+            {
+                "type": "field",
+                "domain": ["geosite:category-ads-all"],
+                "outboundTag": "block"
+            }
+        ]
+    },
+    "inbounds": [
+        {
+            "port": {{ xray_port }},
+            "protocol": "vless",
+            "settings": {
+                "clients": [
+                    {% for client in xray_clients %}
+                    {
+                        "id": "{{ client.id }}",
+                        "flow": "{{ client.flow }}",
+                        "level": {{ client.level }},
+                        "email": "{{ client.email }}"
+                    }{% if not loop.last %},{% endif %}
+                    {% endfor %}
+                ],
+                "decryption": "none",
+                "fallbacks": [
+                    {
+                        "dest": {{ caddy_port }}
+                    }
+                ]
+            },
+            "streamSettings": {
+                "network": "tcp",
+                "security": "tls",
+                "tlsSettings": {
+                    "allowInsecure": false,
+                    "certificates": [
+                        {
+                            "certificateFile": "{{ xray_cert_path }}",
+                            "keyFile": "{{ xray_key_path }}"
+                        }
+                    ],
+                    "alpn": ["http/1.1", "h2"]
+                }
+            }
+        }
+    ],
+    "outbounds": [
+        {
+            "tag": "direct",
+            "protocol": "freedom"
+        },
+        {
+            "tag": "block",
+            "protocol": "blackhole"
+        }
+    ]
+}

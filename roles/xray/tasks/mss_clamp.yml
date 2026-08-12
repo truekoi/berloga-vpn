@@ -1,0 +1,92 @@
+# Clamp the TCP MSS advertised by this box.
+#
+# Lightsail hands the instance an MTU of 9001 (jumbo frames inside AWS), so the
+# kernel advertises an MSS derived from it — while the path to the wider internet
+# is a normal 1500. Segments above that are dropped somewhere in between, and the
+# ICMP "fragmentation needed" replies that would tell TCP to back off are filtered
+# too, so Path MTU Discovery never converges.
+#
+# The failure is quiet and misleading: connections open in milliseconds, small
+# responses arrive fine, and anything full-size stalls until it times out. It
+# looks like a slow or flaky server rather than a sizing problem, and it hits
+# both VLESS and WireGuard because it is a property of the host's egress.
+#
+# Clamping the MSS on outgoing SYNs makes both ends agree on segments that
+# actually fit, without depending on ICMP getting through.
+
+# mss_clamp_value: 0 means "do not clamp" — it must never reach iptables, which
+# would happily install `--set-mss 0` and break every TCP connection through the
+# host. Anything below a sane floor is refused rather than silently applied.
+- name: MSS | disable clamping when switched off
+  block:
+    - name: MSS | stop and remove the clamping unit
+      systemd:
+        name: mss-clamp
+        state: stopped
+        enabled: false
+      failed_when: false
+      become: true
+
+    - name: MSS | drop any leftover rule, including a broken zero one
+      command: "iptables -t mangle -D POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss {{ item }}"
+      loop: "{{ [0, mss_clamp_value | int] | unique }}"
+      failed_when: false
+      changed_when: false
+      become: true
+
+    - name: MSS | report that clamping is off
+      debug:
+        msg: "TCP MSS clamping disabled (mss_clamp_value=0)"
+  when: (mss_clamp_value | int) == 0
+
+- name: MSS | refuse an unusable clamp value
+  fail:
+    msg: >-
+      mss_clamp_value={{ mss_clamp_value }} is not usable. Set 0 to disable
+      clamping, or a value between 536 and 1460 (1460 = a 1500-byte path minus
+      the 40-byte TCP/IP header).
+  when:
+    - (mss_clamp_value | int) != 0
+    - (mss_clamp_value | int) < 536 or (mss_clamp_value | int) > 1460
+
+- name: MSS | install the clamping unit
+  template:
+    src: mss-clamp.service.j2
+    dest: /etc/systemd/system/mss-clamp.service
+    mode: '0644'
+  register: mss_unit
+  become: true
+  when: (mss_clamp_value | int) != 0
+
+- name: MSS | reload systemd when the unit changed
+  systemd:
+    daemon_reload: true
+  when: mss_unit is changed and (mss_clamp_value | int) != 0
+  become: true
+
+# `started`, not `restarted`: the unit is oneshot with RemainAfterExit, so a
+# restart on every run both reported changed and briefly dropped the rule. When
+# the unit file itself changes, the handful of lines above reload systemd and the
+# condition below restarts it — that is the only case where a restart is due.
+- name: MSS | enable and start clamping
+  systemd:
+    name: mss-clamp
+    enabled: true
+    state: "{{ 'restarted' if (mss_unit is defined and mss_unit is changed) else 'started' }}"
+  become: true
+  when: (mss_clamp_value | int) != 0
+
+
+- name: MSS | verify the rule is in place
+  command: iptables -t mangle -C POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss {{ mss_clamp_value }}
+  changed_when: false
+  become: true
+  when: (mss_clamp_value | int) != 0
+
+- name: MSS | report
+  debug:
+    msg: >-
+      TCP MSS clamped to {{ mss_clamp_value }} — the instance MTU is 9001
+      (AWS jumbo frames) while the path out is 1500, so without this the host
+      advertises segments that never arrive.
+  when: (mss_clamp_value | int) != 0

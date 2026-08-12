@@ -1,0 +1,22 @@
+# Real values for a specific deployment: domain, AWS profile, instance and key
+# names, and the roster of people with access. main.yml carries the same keys
+# with placeholders, so the repo stays deployment-agnostic.
+inventory/group_vars/all/99-local.yml
+
+# Client configs and links pulled out of SSM for handing over. Each one is a
+# working credential — a .conf carries a peer's private key, a vless:// link
+# carries the UUID that *is* the password.
+*.conf
+*vless*.txt
+wg-configs/
+
+# Keys, should any ever land here by accident.
+*.pem
+*.key
+id_rsa*
+
+# Editor and tooling noise.
+.claude/settings.local.json
+.DS_Store
+*.retry
+*.swp

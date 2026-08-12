@@ -1,0 +1,155 @@
+# Rotate the instance's public IP.
+#
+# For when the address gets throttled or blocked: filtering equipment tends to
+# strangle a known IP rather than drop it, so the tunnel still connects and hands
+# you a few KB/s.
+# A stop/start assigns a fresh dynamic address without touching the disk, so
+# every key, UUID and package survives — only the A record moves.
+#
+#   ansible-playbook playbook/rotate-ip.yml
+#
+# Clients need no changes: their configs point at the domain, not the address.
+#
+# Deliberately NOT a delete/create: rebuilding takes ~15 minutes and re-installs
+# everything, while stop/start takes ~2 and keeps the box intact. Reach for a
+# rebuild only when the machine itself is broken.
+
+- name: Rotate public IP
+  hosts: localhost
+  gather_facts: false
+
+  tasks:
+    - name: ROTATE | show the address we are leaving
+      command: >
+        aws {{ aws_cli_profile }} lightsail get-instance
+        --instance-name {{ lightsail_instance_name }}
+        --query 'instance.publicIpAddress' --output text
+        --region {{ lightsail_region }}
+      register: old_ip
+      changed_when: false
+
+    - name: ROTATE | refuse to rotate a static IP
+      # A static address survives stop/start, so the rotation would be a no-op
+      # outage: minutes of downtime and the same blocked address at the end.
+      command: >
+        aws {{ aws_cli_profile }} lightsail get-instance
+        --instance-name {{ lightsail_instance_name }}
+        --query 'instance.isStaticIp' --output text
+        --region {{ lightsail_region }}
+      register: is_static
+      changed_when: false
+      failed_when: "'True' in is_static.stdout"
+
+    - name: ROTATE | stop the instance
+      command: >
+        aws {{ aws_cli_profile }} lightsail stop-instance
+        --instance-name {{ lightsail_instance_name }}
+        --region {{ lightsail_region }}
+
+    - name: ROTATE | wait until it is fully stopped
+      # Starting before the stop completes silently keeps the old address.
+      command: >
+        aws {{ aws_cli_profile }} lightsail get-instance-state
+        --instance-name {{ lightsail_instance_name }}
+        --query 'state.name' --output text
+        --region {{ lightsail_region }}
+      register: stop_state
+      until: stop_state.stdout | trim == 'stopped'
+      retries: 40
+      delay: 10
+      changed_when: false
+
+    - name: ROTATE | start it again
+      command: >
+        aws {{ aws_cli_profile }} lightsail start-instance
+        --instance-name {{ lightsail_instance_name }}
+        --region {{ lightsail_region }}
+
+    - name: ROTATE | wait until it is running
+      command: >
+        aws {{ aws_cli_profile }} lightsail get-instance-state
+        --instance-name {{ lightsail_instance_name }}
+        --query 'state.name' --output text
+        --region {{ lightsail_region }}
+      register: run_state
+      until: run_state.stdout | trim == 'running'
+      retries: 40
+      delay: 10
+      changed_when: false
+
+    - name: ROTATE | read the new address
+      command: >
+        aws {{ aws_cli_profile }} lightsail get-instance
+        --instance-name {{ lightsail_instance_name }}
+        --query 'instance.publicIpAddress' --output text
+        --region {{ lightsail_region }}
+      register: new_ip
+      changed_when: false
+
+    - name: ROTATE | fail if the address did not actually change
+      fail:
+        msg: >-
+          Still on {{ new_ip.stdout | trim }} after the restart. AWS occasionally
+          hands back the same address; run this again to get a different one.
+      when: (new_ip.stdout | trim) == (old_ip.stdout | trim)
+
+    - name: ROTATE | publish the new address
+      set_fact:
+        server_ip: "{{ new_ip.stdout | trim }}"
+
+    - name: ROTATE | point the domain at it
+      include_role:
+        name: route53
+        apply:
+          tags: [route53]
+
+    - name: ROTATE | register the host for the next play
+      add_host:
+        name: "{{ lightsail_instance_name }}"
+        groups: vps
+        ansible_host: "{{ server_ip }}"
+        ansible_user: "{{ lightsail_ssh_user }}"
+        ansible_ssh_private_key_file: "{{ lightsail_ssh_key_path }}"
+
+    - name: ROTATE | report
+      debug:
+        msg: >-
+          {{ old_ip.stdout | trim }} -> {{ server_ip }} ; {{ domain }} updated
+          (TTL {{ route53_ttl }}s). Client configs are unchanged — they resolve
+          the domain.
+
+# The reboot may land on a newer kernel than the AmneziaWG module was built for,
+# which leaves awg-quick dead on "Unknown device type". The wireguard role
+# rebuilds it; skipping this play is how a rotation ends with working VLESS and
+# silently broken WireGuard.
+- name: Bring services back up on the new address
+  hosts: vps
+  become: true
+  gather_facts: false
+
+  pre_tasks:
+    - name: ROTATE | wait for SSH
+      wait_for_connection:
+        timeout: 300
+        delay: 5
+
+    - name: ROTATE | gather the base facts
+      setup:
+        gather_subset:
+          - '!all'
+          - min
+
+  roles:
+    - { role: ssm }
+    - { role: wireguard, when: install_wireguard }
+    - { role: xray, when: install_xray }
+
+  post_tasks:
+    - name: ROTATE | verify what is actually running
+      command: "systemctl is-active {{ item }}"
+      register: svc
+      changed_when: false
+      failed_when: svc.stdout | trim != 'active'
+      loop: >-
+        {{ (['xray'] if install_xray | bool else [])
+           + ([wg_quick_unit ~ '@' ~ wg_interface_name] if install_wireguard | bool else []) }}

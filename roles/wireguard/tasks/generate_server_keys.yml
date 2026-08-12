@@ -1,0 +1,28 @@
+# The server key pair is resolved by the ssm role: generated once, then reused
+# from SSM forever, so re-creating the instance never invalidates peers.
+#
+# Sets: wg_private_key, wg_server_public_key
+
+- name: Ensure WireGuard key directory exists
+  file:
+    path: "{{ wg_key_dir }}"
+    state: directory
+    mode: '0700'
+    owner: root
+    group: root
+  become: true
+
+- name: Resolve WireGuard server identity from SSM
+  include_role:
+    name: ssm
+    tasks_from: wireguard
+
+- name: Write server private key to disk for wg-quick
+  copy:
+    content: "{{ wg_private_key }}\n"
+    dest: "{{ wg_key_dir }}/server.key"
+    mode: '0600'
+    owner: root
+    group: root
+  become: true
+  no_log: true

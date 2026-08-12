@@ -1,0 +1,30 @@
+# Real values for THIS deployment. Not in git — see .gitignore.
+#
+# Ansible reads every file in group_vars/all/ and merges them, with this one
+# winning over main.yml, so nothing has to be passed on the command line.
+#
+# main.yml holds the same keys with placeholder values: it documents what a
+# deployment needs without tying the repository to one domain, one AWS account
+# and one set of people.
+
+# --- Where clients connect -------------------------------------------------
+route53_zone_name: example.com
+subdomain: vpn
+
+# --- AWS -------------------------------------------------------------------
+aws_profile: "default"
+
+# Namespace for SSM parameters holding this deployment's identity.
+# Set once, before the first deploy — changing it later orphans all credentials.
+
+lightsail_instance_name: vpn-gw
+lightsail_key_pair_name: vpn-key
+lightsail_ssh_key_path: "~/.ssh/vpn-key"
+
+# --- Who gets access -------------------------------------------------------
+# One roster drives both protocols. Add a name and run with --tags users;
+# remove a name to revoke. Credentials are generated and kept in SSM.
+users:
+  - alice
+  - bob
+ssm_namespace: "vpn"

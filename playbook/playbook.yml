@@ -1,0 +1,143 @@
+
+
+- name: Provision Lightsail instance and DNS
+  hosts: localhost
+  gather_facts: no
+  tasks:
+
+    - name: Fail if both xray_reality and xray_tls are true
+      fail:
+        msg: "xray_tls and xray_reality cannot both be true."
+      when: xray_tls and xray_reality
+
+    # Show which AWS identity the run resolved to BEFORE creating anything.
+    # Credentials are otherwise implicit (AWS_PROFILE / [default]), and landing
+    # in the wrong account is the kind of mistake that is only noticed later.
+    - name: Resolve the AWS account this run will act on
+      command: >
+        aws {{ aws_cli_profile }} sts get-caller-identity
+        --query '[Account,Arn]' --output text
+      register: aws_identity
+      changed_when: false
+      become: false
+      tags: always
+
+    - name: Show the target AWS account
+      debug:
+        msg: >-
+          AWS account {{ aws_identity.stdout.split() | first }}
+          as {{ aws_identity.stdout.split() | last }}
+          (profile: {{ aws_profile if (aws_profile | length > 0) else 'from environment' }},
+          region: {{ lightsail_region }},
+          SSM prefix: /{{ ssm_namespace | default('vpn') }}/{{ deploy_env }})
+      tags: always
+
+    - name: Provision Lightsail instance
+      include_role:
+        name: lightsail
+      register: lightsail_result
+      tags: always
+
+    # The lightsail role also registers the host; this repeats it explicitly so
+    # the connection details do not depend on that role's internals — and, more
+    # importantly, so the SSH key is set here too. Without it the next play
+    # falls back to the default SSH key and cannot log in.
+    - name: Add Lightsail instance to in-memory inventory
+      add_host:
+        name: "{{ lightsail_instance_name }}"
+        groups: vps
+        ansible_host: "{{ server_ip }}"
+        ansible_user: "{{ lightsail_ssh_user }}"
+        ansible_ssh_private_key_file: "{{ lightsail_ssh_key_path }}"
+      when: server_ip is defined
+      # In-memory only; nothing is modified anywhere.
+      changed_when: false
+      tags: always
+
+    - name: Update DNS with Route53
+      include_role:
+        name: route53
+      when: server_ip is defined
+
+- name: Bootstrap VPS
+  hosts: vps
+  become: true
+  # Deliberately false: Ansible gathers facts at the very start of a play,
+  # BEFORE pre_tasks. On a just-created instance SSH is not up yet, so
+  # automatic gathering fails before wait_for_connection ever runs. Facts are
+  # gathered explicitly below, once the host is genuinely reachable.
+  gather_facts: false
+  # `always`: connection setup and fact gathering are prerequisites for every
+  # run, including targeted ones such as --tags users.
+  pre_tasks:
+    - name: Wait for SSH to be available
+      wait_for_connection:
+        timeout: 600
+        delay: 10
+      tags: always
+
+    # A fresh Lightsail box is still running cloud-init, which holds the apt
+    # lock. Without this the first apt task races it and dies with
+    # "Could not get lock /var/lib/dpkg/lock-frontend".
+    - name: Wait for cloud-init to finish
+      raw: cloud-init status --wait || true
+      changed_when: false
+      tags: always
+
+    # Debian 12 ships python3, but gather_facts needs it present before the
+    # first module runs; raw is the only thing that works without it.
+    - name: Ensure Python is available for Ansible modules
+      raw: test -e /usr/bin/python3 || (apt-get update && apt-get install -y python3)
+      changed_when: false
+      tags: always
+
+    # Deliberately limited to the base subset. Full gathering includes network
+    # facts, which shell out to `ethtool -k <iface>` for every interface; on this
+    # instance that call has wedged in uninterruptible sleep (state D) and hung
+    # the play indefinitely — and a D-state process survives kill, so recovering
+    # means rebooting the box.
+    #
+    # Nothing here needs those facts: the only consumer was
+    # ansible_default_ipv4.interface, and the wireguard role derives the egress
+    # interface from `ip route` instead. `min` still provides ansible_kernel,
+    # ansible_distribution and ansible_date_time.
+    - name: Gather facts now that the host is reachable
+      setup:
+        gather_subset:
+          - '!all'
+          - min
+      tags: always
+
+  roles:
+    # First: resolve long-lived identity from SSM (client UUIDs here; the REALITY
+    # and WireGuard keys are pulled in later by their own roles, once the binary
+    # that generates them exists on the host).
+    # `xray` and `wireguard` are in the tag list because this role produces the
+    # facts those roles template with — xray_clients here, and the identity their
+    # own sub-tasks pull in later. Without them `--tags xray` skips this role and
+    # the xray config template dies on an undefined xray_clients.
+    - { role: ssm, tags: [ssm, users, xray, wireguard] }
+    - { role: cloudflared, when: install_doh }   # dnscrypt-proxy (DoH)
+    - { role: dnsmasq,     when: install_dnsmasq }
+    - { role: wireguard,   when: install_wireguard }
+    - { role: xray,        when: install_xray }
+    - { role: caddy,       when: install_caddy }
+
+  # Last, because it collects the finished artefacts from both the wireguard and
+  # xray roles. Runs even when only one of them is installed — the publish tasks
+  # simply skip whichever list is empty.
+  post_tasks:
+    # `apply` is required, not decorative: tags on include_role apply to the
+    # include statement alone, so under --tags the role gets included and every
+    # task inside it is then filtered out. The run reports "included: ssm" and
+    # publishes nothing — which is exactly how this silently did nothing on a
+    # --tags wireguard run.
+    - name: Publish ready-to-paste client configs to SSM
+      include_role:
+        name: ssm
+        tasks_from: publish
+        apply:
+          tags: [ssm, users, xray, wireguard]
+      when: (xray_links | default([]) | length > 0)
+            or (wg_client_configs | default([]) | length > 0)
+      tags: [ssm, users, xray, wireguard]

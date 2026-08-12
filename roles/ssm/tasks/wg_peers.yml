@@ -1,0 +1,115 @@
+# Get-or-create a WireGuard peer identity for every user on the roster.
+#
+# One roster (`users`) drives both Xray and WireGuard, so a user is added in a
+# single place. Each peer's keypair and tunnel IP are generated once and stored
+# in SSM, which means:
+#   - adding a user never disturbs the existing peers' keys or IPs
+#   - removing a user revokes the peer
+#   - re-creating the instance restores every peer unchanged
+#
+# Requires the wg binary, so this runs after the wireguard packages are in.
+
+- name: WGPEERS | load peer roster from SSM
+  include_tasks: read.yml
+  vars:
+    ssm_name: "{{ ssm_param_wg_peers }}"
+
+- name: WGPEERS | parse stored roster
+  set_fact:
+    wg_peers_stored: "{{ (ssm_value | from_json) if (ssm_value | length) > 0 else [] }}"
+  no_log: true
+
+# Names dropped from `users` are revoked; ssm_regenerate discards everything.
+#
+# allowed_ips is recomputed from the stored octet against the CURRENT
+# wg_server_address rather than reused verbatim. The octet is the peer's
+# identity and never changes; the address is derived from it. Reusing the stored
+# string would strand every existing peer in the old subnet the moment
+# wg_server_address changes — the server would listen on one range while the
+# peers claim another, and only newly-created peers would work.
+- name: WGPEERS | keep stored peers still on the roster
+  set_fact:
+    wg_peers_kept_raw: >-
+      {{ [] if (ssm_regenerate | bool)
+         else (wg_peers_stored | selectattr('name', 'in', users) | list) }}
+  no_log: true
+
+- name: WGPEERS | re-derive each kept peer's address from the current subnet
+  set_fact:
+    wg_peers_rebased: >-
+      {{ (wg_peers_rebased | default([]))
+         + [item | combine({'allowed_ips': wg_peer_ip_base ~ '.' ~ item.octet ~ '/32'})] }}
+  loop: "{{ wg_peers_kept_raw }}"
+  loop_control:
+    label: "{{ item.name }}"
+  no_log: true
+
+- name: WGPEERS | adopt the rebased peer list
+  set_fact:
+    wg_peers_kept: "{{ wg_peers_rebased | default([]) }}"
+  no_log: true
+
+- name: WGPEERS | report revoked peers
+  debug:
+    msg: >-
+      Revoking WireGuard peers: {{ (wg_peers_stored | map(attribute='name') | list | difference(users)) | join(', ') }}
+  when: (wg_peers_stored | map(attribute='name') | list | difference(users)) | length > 0
+
+- name: WGPEERS | determine which users still need a peer
+  set_fact:
+    wg_peer_names_missing: "{{ users | difference(wg_peers_kept | map(attribute='name') | list) }}"
+
+# Tunnel IPs are allocated from the free pool rather than by list position, so
+# adding or removing a user never renumbers anyone else.
+- name: WGPEERS | seed the IP allocator with addresses already in use
+  set_fact:
+    wg_used_octets: "{{ wg_peers_kept | map(attribute='octet') | list }}"
+    wg_peers_new: []
+
+- name: WGPEERS | create a keypair and address for each new user
+  include_tasks: wg_peer_new.yml
+  loop: "{{ wg_peer_names_missing }}"
+  loop_control:
+    loop_var: peer_name
+
+- name: WGPEERS | assemble full peer roster
+  set_fact:
+    wg_peers_all: "{{ wg_peers_kept + wg_peers_new }}"
+  no_log: true
+
+# Same reasoning as the Xray roster check: this is about to become the stored
+# source of truth, and a missing peer only shows up as a user whose tunnel was
+# never configured. Addresses are asserted unique too — a collision would break
+# both peers at once and is invisible in the config file.
+- name: WGPEERS | verify every user got a peer
+  assert:
+    that:
+      - (wg_peers_all | length) == (users | length)
+      - (wg_peers_all | map(attribute='name') | sort | list) == (users | sort | list)
+      - (wg_peers_all | map(attribute='octet') | unique | list | length) == (users | length)
+    fail_msg: >-
+      Peer roster is incomplete: {{ wg_peers_all | length }} peers for
+      {{ users | length }} users
+      (missing: {{ users | difference(wg_peers_all | map(attribute='name') | list) | join(', ') or 'none' }}).
+      Refusing to persist it to SSM.
+    quiet: true
+
+- name: WGPEERS | persist roster to SSM when it changed
+  include_tasks: write.yml
+  vars:
+    ssm_name: "{{ ssm_param_wg_peers }}"
+    ssm_put_value: "{{ wg_peers_all | to_json }}"
+  when: wg_peers_all != wg_peers_stored
+
+# Shape expected by the wireguard templates.
+- name: WGPEERS | expand roster into peer objects
+  set_fact:
+    wg_peers_with_keys: >-
+      {{ wg_peers_all | map('combine', {}) | list }}
+  no_log: true
+
+- name: WGPEERS | report roster (names and addresses only)
+  debug:
+    msg: >-
+      WireGuard peers: {{ wg_peers_all | length }}
+      ({{ wg_peers_all | map(attribute='name') | zip(wg_peers_all | map(attribute='allowed_ips')) | map('join', '=') | join(', ') }})

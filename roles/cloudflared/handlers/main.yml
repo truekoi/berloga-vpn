@@ -1,0 +1,6 @@
+- name: Restart encrypted resolver
+  systemd:
+    name: unbound
+    state: restarted
+    daemon_reload: yes
+  tags: always

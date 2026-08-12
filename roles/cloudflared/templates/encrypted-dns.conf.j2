@@ -1,0 +1,34 @@
+# Managed by Ansible — roles/cloudflared (encrypted upstream resolver).
+#
+# Drop-in for Debian's unbound. Serves dnsmasq only; dnsmasq owns :53.
+
+server:
+    # Explicit port and interface: unbound's default is 127.0.0.1:53, which
+    # would collide head-on with dnsmasq.
+    port: {{ doh_port }}
+    interface: 127.0.0.1
+
+    access-control: 127.0.0.1/32 allow
+    access-control: 0.0.0.0/0 refuse
+
+    # Upstreams are reached over TLS, so the CA bundle must be present or every
+    # forward fails closed.
+    tls-cert-bundle: "/etc/ssl/certs/ca-certificates.crt"
+
+    do-ip6: no
+    hide-identity: yes
+    hide-version: yes
+    qname-minimisation: yes
+
+    cache-min-ttl: 60
+    prefetch: yes
+
+# All queries leave over DNS-over-TLS. The name after '#' is what the upstream
+# certificate is verified against — without it the connection is encrypted but
+# unauthenticated, which defeats the point.
+forward-zone:
+    name: "."
+    forward-tls-upstream: yes
+{% for up in dot_upstreams %}
+    forward-addr: {{ up }}
+{% endfor %}

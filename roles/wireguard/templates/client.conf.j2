@@ -1,0 +1,42 @@
+[Interface]
+PrivateKey = {{ item.private_key }}
+Address = {{ item.allowed_ips }}
+{# Omitted entirely when wg_client_dns is empty, rather than emitted blank: a
+   client config that names no DNS server falls back to whatever the client app
+   is configured with. Useful where the app's own DNS handling conflicts with a
+   tunnel-side resolver — see the wg_client_dns comment in defaults. #}
+{% if (wg_client_dns | default('') | trim | length) > 0 %}
+DNS = {{ wg_client_dns }}
+{% endif %}
+{# Written as configured, with no S4 arithmetic: a working 2.0 profile in the
+   wild pins 1376 regardless of its S4, so deriving the value made ours drift
+   upward whenever S4 was small — exactly the wrong direction. See wg_client_mtu. #}
+MTU = {{ wg_client_mtu }}
+{% if wg_obfuscation | bool %}
+Jc = {{ wg_awg_jc }}
+Jmin = {{ wg_awg_jmin }}
+Jmax = {{ wg_awg_jmax }}
+S1 = {{ wg_obfs.S1 }}
+S2 = {{ wg_obfs.S2 }}
+{% if (wg_awg_version | int) >= 2 %}
+S3 = {{ wg_obfs.S3 }}
+S4 = {{ wg_obfs.S4 }}
+{% endif %}
+H1 = {{ wg_obfs.H1 }}
+H2 = {{ wg_obfs.H2 }}
+H3 = {{ wg_obfs.H3 }}
+H4 = {{ wg_obfs.H4 }}
+{% if (wg_awg_version | int) >= 2 and wg_obfs.I1 is defined %}
+{# Decoy packet sent before the handshake: a well-formed DNS query, so the start
+   of the flow reads as a name lookup rather than a tunnel opening. #}
+I1 = {{ wg_obfs.I1 }}
+{% endif %}
+{% endif %}
+
+[Peer]
+PublicKey = {{ wg_server_public_key }}
+AllowedIPs = 0.0.0.0/0, ::/0
+{# Endpoint is the domain, not the IP: the A record follows instance rebuilds,
+   so a blocked-IP replacement does not invalidate client configs. #}
+Endpoint = {{ domain }}:{{ wg_port }}
+PersistentKeepalive = 25

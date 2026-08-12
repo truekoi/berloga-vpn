@@ -1,0 +1,27 @@
+- name: Ensure BBR sysctl parameters are set
+  sysctl:
+    name: "{{ item.name }}"
+    value: "{{ item.value }}"
+    sysctl_file: /etc/sysctl.conf
+    state: present
+    reload: yes
+  loop:
+    - { name: 'net.core.default_qdisc', value: 'fq' }
+    - { name: 'net.ipv4.tcp_congestion_control', value: 'bbr' }
+
+- name: Ensure BBR is the active congestion control algorithm
+  command: sysctl net.ipv4.tcp_congestion_control
+  register: tcp_cc_check
+  changed_when: false
+
+- name: Fail if BBR is not enabled
+  fail:
+    msg: "BBR is not active. Reboot may be required or kernel might not support it."
+  when: "'bbr' not in tcp_cc_check.stdout"
+
+- name: Reboot the system to apply BBR settings (optional)
+  reboot:
+    msg: "Rebooting for BBR to take effect"
+    connect_timeout: 5
+    reboot_timeout: 600
+  when: "'bbr' not in tcp_cc_check.stdout"

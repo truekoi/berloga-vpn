@@ -1,0 +1,68 @@
+# Get-or-create the WireGuard server identity.
+#
+# Previously the key was generated on the box and survived only thanks to
+# `creates:` — so it was lost the moment the instance was re-created, which is
+# exactly the routine operation here (blocked IP -> rebuild), and every peer had
+# to be reconfigured. Now the key lives in SSM and the box is disposable.
+#
+# Requires the wg binary on the target host, so this runs after wireguard install.
+
+- name: WG | load server private key from SSM
+  include_tasks: read.yml
+  vars:
+    ssm_name: "{{ ssm_param_wg_priv }}"
+
+- name: WG | remember stored private key
+  set_fact:
+    wg_private_key_stored: "{{ ssm_value }}"
+  no_log: true
+
+- name: WG | decide whether to generate (missing, or forced by ssm_regenerate)
+  set_fact:
+    wg_bootstrap: "{{ (wg_private_key_stored | length) == 0 or (ssm_regenerate | bool) }}"
+
+- name: WG | warn that a forced regeneration breaks every peer
+  debug:
+    msg: >-
+      ssm_regenerate=true — overwriting the existing WireGuard server key.
+      Every peer config must be updated with the new server public key.
+  when:
+    - ssm_regenerate | bool
+    - (wg_private_key_stored | length) > 0
+
+- name: WG | generate a new server private key
+  command: "{{ wg_bin }} genkey"
+  register: wg_genkey
+  when: wg_bootstrap
+  changed_when: wg_bootstrap
+  no_log: true
+
+- name: WG | persist server private key to SSM
+  include_tasks: write.yml
+  vars:
+    ssm_name: "{{ ssm_param_wg_priv }}"
+    ssm_put_value: "{{ wg_genkey.stdout | trim }}"
+  when: wg_bootstrap
+
+- name: WG | select the effective private key
+  set_fact:
+    wg_private_key: "{{ (wg_genkey.stdout | trim) if wg_bootstrap else wg_private_key_stored }}"
+  no_log: true
+
+# Derived rather than stored: `wg pubkey` is a stable CLI contract, unlike
+# Xray's x25519 output.
+- name: WG | derive server public key
+  shell: printf '%s' '{{ wg_private_key }}' | {{ wg_bin }} pubkey
+  register: wg_pubkey_result
+  changed_when: false
+  no_log: true
+
+- name: WG | set server public key fact
+  set_fact:
+    wg_server_public_key: "{{ wg_pubkey_result.stdout | trim }}"
+
+- name: WG | report server identity (public data only)
+  debug:
+    msg: >-
+      WireGuard server key {{ 'created and stored in SSM' if wg_bootstrap else 'restored from SSM' }}
+      — pub={{ wg_server_public_key }}

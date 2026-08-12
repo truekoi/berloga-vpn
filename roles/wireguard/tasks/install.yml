@@ -1,0 +1,281 @@
+- name: Get current kernel version
+  tags: wireguard
+  command: uname -r
+  register: kernel_version
+  changed_when: false
+
+# Debian ships several kernel flavours; this box runs the `cloud-amd64` one.
+# The headers METApackage must match that flavour, because it is what pulls in
+# new headers when the kernel is upgraded — and DKMS can only rebuild a module
+# for a kernel whose headers are present.
+#
+# Getting this wrong is silent until the next reboot: unattended-upgrades
+# installs a new kernel, DKMS cannot build against it, the box keeps running the
+# old one, and everything looks fine — until a reboot lands on the new kernel
+# with no amneziawg module and awg-quick fails with "Unknown device type".
+- name: Derive the kernel flavour (e.g. cloud-amd64)
+  tags: wireguard
+  set_fact:
+    kernel_flavour: "{{ kernel_version.stdout | regex_replace('^[0-9]+\\.[0-9]+\\.[0-9]+-[0-9]+-', '') }}"
+
+- name: Enable IPv4 forwarding
+  tags: wireguard
+  sysctl:
+    name: net.ipv4.ip_forward
+    value: "1"
+    state: present
+    reload: yes
+    sysctl_set: yes
+
+# --- Plain WireGuard ---------------------------------------------------------
+
+- name: Install WireGuard
+  tags: wireguard
+  apt:
+    name:
+      - wireguard-tools
+      - "linux-headers-{{ kernel_version.stdout }}"
+    state: present
+    update_cache: yes
+  when: not (wg_obfuscation | bool)
+
+# --- AmneziaWG ---------------------------------------------------------------
+#
+# The kernel module is built by DKMS, so headers must match the running kernel.
+
+- block:
+    - name: AmneziaWG | install prerequisites
+      apt:
+        name:
+          - software-properties-common
+          - python3-launchpadlib
+          - gnupg2
+          - dkms
+          # Both on purpose: the exact headers let DKMS build for the kernel
+          # running right now, the metapackage keeps headers arriving with every
+          # future kernel upgrade so the module is rebuilt before the reboot
+          # that would otherwise leave the tunnel dead.
+          - "linux-headers-{{ kernel_version.stdout }}"
+          - "linux-headers-{{ kernel_flavour }}"
+        state: present
+        update_cache: yes
+
+    # --- Make the DKMS build survivable on a 512 MB instance ----------------
+    #
+    # Compiling the kernel module on nano_3_0 gets the compiler OOM-killed:
+    #   gcc-12: fatal error: Killed signal terminated program cc1
+    # The box has 512 MB and is already running unbound, dnsmasq and xray.
+    # Swap plus a single build job keeps peak usage inside that budget.
+    # The swap file is left in place afterwards — a 512 MB VPS benefits from it
+    # in general, and it costs only disk.
+
+    - name: Check for existing swap
+      command: swapon --show=NAME --noheadings
+      register: swap_present
+      changed_when: false
+
+    - name: Create swap file
+      command: "fallocate -l {{ swap_size }} {{ swap_file }}"
+      args:
+        creates: "{{ swap_file }}"
+      when: (swap_present.stdout | trim | length) == 0
+      register: swap_created
+
+    - name: Restrict swap file permissions
+      file:
+        path: "{{ swap_file }}"
+        owner: root
+        group: root
+        mode: '0600'
+      when: swap_created is changed
+
+    - name: Format swap file
+      command: "mkswap {{ swap_file }}"
+      when: swap_created is changed
+
+    - name: Enable swap
+      command: "swapon {{ swap_file }}"
+      when: swap_created is changed
+
+    - name: Persist swap across reboots
+      lineinfile:
+        path: /etc/fstab
+        regexp: "^{{ swap_file }}\\s"
+        line: "{{ swap_file }} none swap sw 0 0"
+        state: present
+
+    # Swap should be a safety net for the build, not something the running
+    # services fall into during normal operation.
+    - name: Keep the kernel off swap unless it is actually needed
+      sysctl:
+        name: vm.swappiness
+        value: "10"
+        state: present
+        reload: yes
+
+    # DKMS defaults to one job per core; each cc1 for this module peaks well
+    # above what a 512 MB box can give two of them at once.
+    - name: Limit DKMS to a single build job
+      lineinfile:
+        path: /etc/dkms/framework.conf
+        regexp: '^#?\s*parallel_jobs='
+        line: "parallel_jobs=1"
+        create: yes
+        mode: '0644'
+
+    # Guarded by an explicit check: add-apt-repository appends unconditionally,
+    # so running it every time grows the .list file by a duplicate entry per run
+    # and apt then warns the source is configured multiple times.
+    - name: AmneziaWG | check whether the PPA is already configured
+      find:
+        paths: /etc/apt/sources.list.d
+        patterns: "*amnezia*"
+      register: awg_ppa_existing
+
+    - name: AmneziaWG | add the Amnezia PPA
+      command: add-apt-repository -y --no-update ppa:amnezia/ppa
+      when: (awg_ppa_existing.files | default([])) | length == 0
+
+    - name: AmneziaWG | locate the generated PPA source file
+      find:
+        paths: /etc/apt/sources.list.d
+        patterns: "*amnezia*"
+      register: awg_ppa_files
+
+    # add-apt-repository stamps the host's own codename (bookworm), which this
+    # Ubuntu PPA does not publish, so `apt update` would 404 on the Release
+    # file. Rewrite it to a series the PPA actually builds for.
+    - name: AmneziaWG | point the PPA at a codename it publishes
+      replace:
+        path: "{{ item.path }}"
+        regexp: '(ppa\.launchpadcontent\.net/amnezia/ppa/ubuntu/?\s+)\S+'
+        replace: '\g<1>{{ amneziawg_ppa_codename }}'
+      loop: "{{ awg_ppa_files.files }}"
+      loop_control:
+        label: "{{ item.path }}"
+
+    # Is there already a usable module for the kernel we are running? Everything
+    # below hangs off this answer, so it is asked before anything is touched.
+    - name: AmneziaWG | check whether a module is already built for this kernel
+      command: "dkms status -m amneziawg -k {{ kernel_version.stdout }}"
+      register: awg_built_before
+      changed_when: false
+      failed_when: false
+
+    - name: AmneziaWG | note whether a rebuild is needed
+      set_fact:
+        awg_needs_build: "{{ 'installed' not in (awg_built_before.stdout | default('')) }}"
+
+    # A previous OOM-killed build leaves amneziawg-dkms unpacked but
+    # unconfigured, and a half-built tree under /var/lib/dkms — both make the
+    # retry fail for the wrong reason.
+    #
+    # Guarded by awg_needs_build, and that guard is the whole point: unconditional
+    # `dkms remove` deleted the *working* module on every single run, leaving
+    # WireGuard dead until the build task further down finished rebuilding it.
+    # A routine re-run of the playbook thus took the tunnel down for a minute for
+    # no reason, and reported `changed` while doing it.
+    - name: AmneziaWG | drop a half-built DKMS tree from a failed attempt
+      command: dkms remove amneziawg/1.0.0 --all
+      register: awg_dkms_clean
+      failed_when: false
+      changed_when: awg_dkms_clean.rc == 0
+      when: awg_needs_build | bool
+
+    - name: AmneziaWG | finish any interrupted dpkg configuration
+      command: dpkg --configure -a
+      register: awg_dpkg_fix
+      failed_when: false
+      changed_when: (awg_dpkg_fix.stdout | trim | length) > 0
+      when: awg_needs_build | bool
+
+    - name: AmneziaWG | install kernel module and tools
+      apt:
+        name:
+          - amneziawg
+          - amneziawg-tools
+        state: present
+        update_cache: yes
+
+    # Re-checked after apt: installing the packages may have built the module via
+    # postinst, and on a kernel upgrade apt may have pulled a newer source tree.
+    # Cheap to ask, and it keeps the build below from running needlessly.
+    - name: AmneziaWG | re-check whether the module is built for the running kernel
+      command: "dkms status -m amneziawg -k {{ kernel_version.stdout }}"
+      register: awg_dkms_built
+      changed_when: false
+      failed_when: false
+
+    - name: AmneziaWG | find the DKMS source version supplied by the package
+      find:
+        paths: /usr/src
+        patterns: "amneziawg-*"
+        file_type: directory
+      register: awg_src
+      when: "'installed' not in (awg_dkms_built.stdout | default(''))"
+
+    - name: AmneziaWG | build and install the module for the running kernel
+      command: >-
+        dkms install
+        amneziawg/{{ (awg_src.files | sort(attribute='path') | last).path | basename | regex_replace('^amneziawg-', '') }}
+        -k {{ kernel_version.stdout }} --force
+      when:
+        - "'installed' not in (awg_dkms_built.stdout | default(''))"
+        - (awg_src.files | default([])) | length > 0
+
+    - name: AmneziaWG | ensure the config directory exists
+      file:
+        path: "{{ wg_config_dir }}"
+        state: directory
+        mode: '0700'
+        owner: root
+        group: root
+
+    - name: AmneziaWG | verify the kernel module loads
+      command: modprobe amneziawg
+      changed_when: false
+      register: awg_modprobe
+      failed_when: awg_modprobe.rc != 0
+
+  rescue:
+    # A dpkg exit code says nothing about why a DKMS build failed; the reason is
+    # only ever in make.log. Surface it here instead of requiring a manual SSH.
+    - name: AmneziaWG | locate DKMS build logs
+      find:
+        paths: /var/lib/dkms/amneziawg
+        patterns: "make.log"
+        recurse: true
+      register: awg_make_logs
+      failed_when: false
+
+    - name: AmneziaWG | read the most recent build log
+      command: "tail -40 {{ (awg_make_logs.files | sort(attribute='mtime') | last).path }}"
+      register: awg_make_log
+      failed_when: false
+      changed_when: false
+      when: (awg_make_logs.files | default([])) | length > 0
+
+    - name: AmneziaWG | collect DKMS status
+      command: dkms status
+      register: awg_dkms_status
+      failed_when: false
+      changed_when: false
+
+    - name: AmneziaWG | show why the module did not build
+      debug:
+        msg: >-
+          {{ ['running kernel: ' ~ kernel_version.stdout,
+              'dkms status: ' ~ (awg_dkms_status.stdout | default('n/a'))]
+             + ['--- make.log (tail) ---']
+             + (awg_make_log.stdout_lines | default(['no build log found'])) }}
+
+    - name: AmneziaWG | fail with the diagnostics above
+      fail:
+        msg: >-
+          AmneziaWG kernel module failed to build. See make.log above. If the
+          module cannot be built for this kernel, set wg_obfuscation: false to
+          fall back to plain WireGuard, or switch to the userspace
+          implementation.
+
+  when: wg_obfuscation | bool
+  tags: wireguard

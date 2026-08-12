@@ -1,0 +1,13 @@
+- name: Check if Caddy is already installed
+  command: which caddy
+  register: caddy_check
+  changed_when: false
+  failed_when: false
+  tags: caddy
+
+
+- name: Set caddy_free flag
+  tags: caddy
+  set_fact:
+    caddy_free: "{{ caddy_check.rc != 0 }}"
+

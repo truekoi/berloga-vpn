@@ -1,0 +1,7 @@
+# `always`: a targeted run (--tags users) rewrites config.json, so the restart
+# that applies it must not be filtered out by tag selection.
+- name: Restart Xray
+  systemd:
+    name: xray
+    state: restarted
+  tags: always

@@ -1,0 +1,14 @@
+# Encrypted upstream resolver (unbound over DNS-over-TLS).
+# See tasks/main.yml for why this is neither cloudflared nor dnscrypt-proxy.
+
+# Port dnsmasq forwards to. Not 53 — dnsmasq owns that.
+doh_port: 5053
+
+# DoT upstreams, as addr@port#hostname. The hostname is what the upstream
+# certificate is checked against; dropping it would leave the connection
+# encrypted but unauthenticated. More than one gives unbound somewhere to fail
+# over if a provider becomes unreachable.
+dot_upstreams:
+  - "1.1.1.1@853#cloudflare-dns.com"
+  - "1.0.0.1@853#cloudflare-dns.com"
+  - "9.9.9.9@853#dns.quad9.net"

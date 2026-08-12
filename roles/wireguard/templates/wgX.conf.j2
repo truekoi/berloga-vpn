@@ -1,0 +1,41 @@
+[Interface]
+PrivateKey = {{ wg_private_key }}
+Address = {{ wg_server_address }}
+{# Same value both ends, written as configured — see wg_client_mtu in defaults. #}
+MTU = {{ wg_client_mtu }}
+{# main_int comes from `ip -o -4 route`, deliberately not ansible_default_ipv4:
+   populating that fact requires Ansible's network fact gathering, which shells
+   out to `ethtool -k <iface>` per interface. On this instance that call wedges
+   in uninterruptible sleep (state D) and hangs the whole play — and a D-state
+   process cannot be killed, only rebooted away. #}
+PostUp = iptables -t nat -I POSTROUTING -o {{ wg_egress_interface }} -j MASQUERADE
+PreDown = iptables -t nat -D POSTROUTING -o {{ wg_egress_interface }} -j MASQUERADE
+ListenPort = {{ wg_port }}
+{% if wg_obfuscation | bool %}
+
+# AmneziaWG obfuscation. S1..S4 and H1..H4 come from SSM and MUST be identical on
+# every client; Jc/Jmin/Jmax may differ per peer.
+Jc = {{ wg_awg_jc }}
+Jmin = {{ wg_awg_jmin }}
+Jmax = {{ wg_awg_jmax }}
+S1 = {{ wg_obfs.S1 }}
+S2 = {{ wg_obfs.S2 }}
+{% if (wg_awg_version | int) >= 2 %}
+S3 = {{ wg_obfs.S3 }}
+S4 = {{ wg_obfs.S4 }}
+{% endif %}
+H1 = {{ wg_obfs.H1 }}
+H2 = {{ wg_obfs.H2 }}
+H3 = {{ wg_obfs.H3 }}
+H4 = {{ wg_obfs.H4 }}
+{% if (wg_awg_version | int) >= 2 and wg_obfs.I1 is defined %}
+I1 = {{ wg_obfs.I1 }}
+{% endif %}
+{% endif %}
+
+{% for peer in wg_peers_with_keys %}
+[Peer]
+PublicKey = {{ peer.public_key }}
+AllowedIPs = {{ peer.allowed_ips }}
+
+{% endfor %}

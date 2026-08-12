@@ -1,0 +1,97 @@
+- import_tasks: check_installed.yml
+
+- block:
+    - import_tasks: install.yml
+      tags: wireguard
+
+    # Server key and peer identities both come from SSM (see roles/ssm).
+    - import_tasks: generate_server_keys.yml
+      tags: [wireguard, users]
+
+    - import_tasks: generate_peers.yml
+      tags: [wireguard, users]
+
+    - name: Get main interface name
+      shell: ip -o -4 route show to default | awk '{print $5}'
+      register: main_int
+      changed_when: false
+      tags: [wireguard, users]
+
+    # Promoted to a checked fact rather than used straight from the template:
+    # an empty value would render a MASQUERADE rule with no -o interface, which
+    # applies successfully and NATs everything, instead of failing here.
+    - name: Determine the egress interface for MASQUERADE
+      set_fact:
+        wg_egress_interface: "{{ main_int.stdout | trim }}"
+      failed_when: (main_int.stdout | trim | length) == 0
+      tags: [wireguard, users]
+
+    - name: Generate server config
+      template:
+        src: wgX.conf.j2
+        dest: "{{ wg_config_dir }}/{{ wg_interface_name }}.conf"
+        mode: '0600'
+      notify: Restart WireGuard
+      tags: [wireguard, users]
+
+    # Every user gets a ready-to-import config. Keys are known here because they
+    # come from SSM instead of being pasted into group_vars by hand, so this now
+    # covers all peers rather than only the dynamically-keyed ones.
+    - name: Generate client configs
+      template:
+        src: client.conf.j2
+        dest: "{{ wg_config_dir }}/{{ item.name }}.conf"
+        mode: '0600'
+      loop: "{{ wg_peers_with_keys }}"
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: true
+      tags: [wireguard, users]
+
+    - name: Remove configs of revoked users
+      file:
+        path: "{{ wg_config_dir }}/{{ item }}.conf"
+        state: absent
+      loop: "{{ (wg_peers_stored | default([]) | map(attribute='name') | list) | difference(users) }}"
+      tags: [wireguard, users]
+
+    # Rendered a second time into a fact so the finished file — not just the
+    # ingredients — can be published to SSM for copy-paste. lookup('template')
+    # runs on the control node against the same template the server got, so the
+    # two cannot drift.
+    - name: Collect ready-to-paste client configs
+      set_fact:
+        wg_client_configs: >-
+          {{ (wg_client_configs | default([]))
+             + [{'name': item.name, 'config': lookup('template', 'client.conf.j2')}] }}
+      loop: "{{ wg_peers_with_keys }}"
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: true
+      tags: [wireguard, users]
+
+    # Toggling wg_obfuscation swaps the whole toolchain (awg-quick@awg0 <->
+    # wg-quick@wg0), but the previously active unit keeps running and holds
+    # ListenPort 51820. The new one then dies on "RTNETLINK answers: Address
+    # already in use", which names the port but not the culprit. Stop the other
+    # variant first; it is a no-op when it was never up.
+    - name: Stop the other WireGuard flavour before switching
+      systemd:
+        name: "{{ 'wg-quick@wg0' if (wg_obfuscation | bool) else 'awg-quick@awg0' }}"
+        state: stopped
+        enabled: no
+      failed_when: false
+      tags: wireguard
+
+    - name: Enable and start WireGuard
+      systemd:
+        name: "{{ wg_quick_unit }}@{{ wg_interface_name }}"
+        enabled: yes
+        state: started
+      tags: wireguard
+
+  # Block tags cascade to every child, so `users` is set per task instead — only
+  # on what an add/revoke actually needs, so --tags users never reinstalls
+  # packages or restarts more than necessary.
+  when: install_wireguard
+  tags: wireguard
